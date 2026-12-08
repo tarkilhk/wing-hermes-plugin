@@ -63,7 +63,8 @@ COMPONENTS = {
 
 
 def supports_client(name, version):
-    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", str(version))
+    # Flutter's Android debug and profile builds retain the release catalog.
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)(?:-(?:dev|perfqa))?", str(version))
     return name == "wing" and match is not None and tuple(map(int, match.groups())) >= (1, 5, 0)
 
 

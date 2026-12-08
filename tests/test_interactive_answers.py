@@ -107,7 +107,10 @@ def test_model_can_discover_when_to_load_the_plugin_skill():
     [guidance] = sections
     assert guidance({"client": "desktop", "client_version": "4.0.0"}) == ""
     assert guidance({"client": "wing", "client_version": "1.4.2"}) == ""
-    assert "wing_present_ui" in guidance({"client": "wing", "client_version": "1.5.0"})
+    for version in ("1.5.0", "1.5.0-dev", "1.5.0-perfqa"):
+        assert "wing_present_ui" in guidance({"client": "wing", "client_version": version})
+    for version in ("1.4.9-dev", "1.5.0-unknown"):
+        assert guidance({"client": "wing", "client_version": version}) == ""
     [(name, skill_path, meta)] = skills
     assert name == "interactive-answer"
     assert meta["description"] == answers.WHEN
