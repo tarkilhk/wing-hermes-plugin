@@ -5,9 +5,14 @@ from functools import partial
 
 def register(ctx):
     from .drafts import CREATE_SCHEMA, READ_SCHEMA, create_draft, read_draft
-    from .interactive_answers import SCHEMA, SKILL, present
+    from .interactive_answers import SCHEMA, SKILL, WHEN, present
 
-    ctx.register_skill("interactive-answer", SKILL)
+    ctx.register_skill(
+        "interactive-answer",
+        SKILL,
+        description=WHEN,
+        frontmatter={"metadata": {"hermes": {"requires_tools": [SCHEMA["name"]]}}},
+    )
     for schema, handler in (
         (CREATE_SCHEMA, partial(create_draft, post_card=ctx.post_card)),
         (READ_SCHEMA, read_draft),
@@ -19,5 +24,5 @@ def register(ctx):
             schema=schema,
             handler=handler,
             description=schema["description"],
-            emoji="✉️",
+            emoji="☑️" if schema is SCHEMA else "✉️",
         )

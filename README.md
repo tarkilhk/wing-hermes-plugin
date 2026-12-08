@@ -5,6 +5,10 @@ through your Hermes backend.
 
 ## Features
 
+- **Interactive answers.** Wing 1.5 can show native single- and multiple-choice
+  forms when a decision belongs to you. Enable the profile’s `wing_answers`
+  toolset and grant `conversation.cards` in Hermes. Submitting a form sends
+  your selections back to the same conversation.
 - **GPT Live voice:** talk using your ChatGPT subscription, with
   context from the selected Hermes profile. Hermes handles credentials and tools;
   Wing handles audio on your phone.

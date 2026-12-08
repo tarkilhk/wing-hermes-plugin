@@ -46,7 +46,7 @@ def test_round_trip_and_replay(api, tmp_path, monkeypatch):
             "surfaceId": key,
             "name": "submit",
             "timestamp": "2026-12-08T00:00:00Z",
-            "sourceComponentId": "wingReservedSubmit",
+            "sourceComponentId": "root",
             "context": {"answers": {"scope": ["api"]}},
         },
     }
@@ -73,3 +73,25 @@ def test_only_capable_submitting_client(client):
 def test_rejects_unsupported_components():
     with pytest.raises(ValueError):
         answers.compile_answer('root = Image("https://example.org/img")')
+
+
+def test_model_can_discover_when_to_load_the_plugin_skill():
+    path = ROOT / "__init__.py"
+    spec = importlib.util.spec_from_file_location("wing_skill_registration", path)
+    import sys
+
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    skills = []
+    ctx = SimpleNamespace(
+        register_skill=lambda name, path, **meta: skills.append((name, path, meta)),
+        register_tool=lambda **tool: None,
+        post_card=lambda *args, **kwargs: {},
+    )
+    module.register(ctx)
+    [(name, skill_path, meta)] = skills
+    assert name == "interactive-answer"
+    assert meta["description"] == answers.WHEN
+    assert meta["frontmatter"]["metadata"]["hermes"]["requires_tools"] == ["wing_present_ui"]
+    assert answers.WHEN in skill_path.read_text()

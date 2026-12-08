@@ -92,7 +92,7 @@ def test_tool_registration_card_and_exact_read_without_voice_credentials(store, 
 
     module.register(
         SimpleNamespace(
-            register_skill=lambda name, path: None,
+            register_skill=lambda name, path, **metadata: None,
             register_tool=lambda **kwargs: calls.append(kwargs),
             post_card=post_card,
         )

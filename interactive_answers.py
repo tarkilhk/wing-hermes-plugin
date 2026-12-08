@@ -126,6 +126,19 @@ def compile_answer(source):
             node.update(id=key, component=kind, children=children)
         else:
             raise AnswerError(f"{key} must be a Text, Column or ChoicePicker.")
+    by_id = {node["id"]: node for node in nodes}
+    if len(by_id) != len(nodes) or by_id.get("root", {}).get("component") != "Column":
+        raise AnswerError("Use distinct component IDs and a root Column.")
+    visited = set()
+    pending = ["root"]
+    while pending:
+        key = pending.pop()
+        if not isinstance(key, str) or key not in by_id or key in visited:
+            raise AnswerError("Each component must appear exactly once under root.")
+        visited.add(key)
+        pending.extend(by_id[key].get("children", []))
+    if len(visited) != len(nodes):
+        raise AnswerError("Each component must be reachable from root.")
     if not fields:
         raise AnswerError("Include a ChoicePicker for the decision.")
     # The client owns the submit control and emits one standard A2UI action.
@@ -210,7 +223,7 @@ def record_action(session_id, key, message):
         message.get("version") != "1.0"
         or action.get("surfaceId") != key
         or action.get("name") != "submit"
-        or action.get("sourceComponentId") != "wingReservedSubmit"
+        or action.get("sourceComponentId") != "root"
     ):
         raise AnswerError("The submission does not belong to this interactive answer.")
     answers = action.get("context", {}).get("answers")
