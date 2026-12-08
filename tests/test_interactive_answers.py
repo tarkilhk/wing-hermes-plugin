@@ -107,3 +107,19 @@ def test_model_can_discover_when_to_load_the_plugin_skill():
     assert meta["description"] == answers.WHEN
     assert meta["frontmatter"]["metadata"]["hermes"]["requires_tools"] == ["wing_present_ui"]
     assert answers.WHEN in skill_path.read_text()
+
+
+def test_packaged_skill_matches_the_google_sdk_catalog_generator():
+    spec = importlib.util.spec_from_file_location(
+        "wing_catalog_build", ROOT / "scripts/build_interactive_skill.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    assert answers.SKILL.read_text() == mod.generate()
+
+
+@pytest.mark.parametrize("bad_children", [["scope", "scope"], ["missing"], ["root"], []])
+def test_form_tree_must_reach_each_field_once(bad_children):
+    nodes = [{"id": "root", "component": "Column", "children": bad_children}, EXAMPLE[1]]
+    with pytest.raises(answers.AnswerError):
+        answers.compile_answer(nodes)
