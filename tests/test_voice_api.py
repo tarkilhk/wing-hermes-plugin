@@ -5,13 +5,14 @@ import httpx
 import pytest
 from conftest import SDP, make_app
 
-BASE = "/api/plugins/wing/voice/v2"
+BASE = "/api/plugins/wing/voice/v3"
 
 
-def test_status_is_capability_only_and_records_no_provider_call(client, host):
-    response = client.get(BASE + "/status?profile=alice&mode=subscription")
+def test_status_is_capability_only_and_records_no_provider_call(client, host, api):
+    response = client.get(BASE + "/status?profile=alice")
     assert response.status_code == 200
-    assert response.json()["modes"] == ["subscription"]
+    assert response.json()["contractVersion"] == 3
+    assert response.json()["voices"] == list(api.SUBSCRIPTION_VOICES)
     assert response.json()["capabilities"] == {"profileContext": True, "historyAppend": False}
     assert host.calls == []
 
@@ -20,7 +21,6 @@ def test_success_preserves_sdp_and_uses_host_instructions(client, host, api):
     response = client.post(
         BASE + "/session?profile=alice",
         json={
-            "mode": "subscription",
             "system_prompt": None,
             "cwd": "/workspace",
             "voice": "cove",
@@ -30,7 +30,7 @@ def test_success_preserves_sdp_and_uses_host_instructions(client, host, api):
     assert response.status_code == 200
     result = response.json()
     assert result["answer"] == SDP
-    assert result["mode"] == "subscription"
+    assert result["contractVersion"] == 3
     assert result["protocol"] == "codex-live-v3"
     assert result["handoff"] == "client"
     profile, args, kwargs = host.calls[0]
@@ -46,7 +46,8 @@ def test_success_preserves_sdp_and_uses_host_instructions(client, host, api):
 @pytest.mark.parametrize(
     "extra",
     [
-        {"mode": "other"},
+        {"mode": "api"},
+        {"mode": "subscription"},
         {"context": "invented profile context"},
         {"profile": "bob"},
         {"url": "https://example.com"},
@@ -63,7 +64,6 @@ def test_invalid_request_never_reaches_credentials(client, host, extra):
     response = client.post(
         BASE + "/session",
         json={
-            "mode": "subscription",
             "system_prompt": None,
             "cwd": "/workspace",
             "voice": "cove",
@@ -83,7 +83,6 @@ def test_provider_errors_are_safe_and_never_retried(client, host, code, expected
     response = client.post(
         BASE + "/session",
         json={
-            "mode": "subscription",
             "system_prompt": None,
             "cwd": "/workspace",
             "voice": "cove",
@@ -101,7 +100,6 @@ def test_invalid_provider_answer_is_not_returned(client, host, body):
     response = client.post(
         BASE + "/session",
         json={
-            "mode": "subscription",
             "system_prompt": None,
             "cwd": "/workspace",
             "voice": "cove",
@@ -120,7 +118,6 @@ def test_exceptions_do_not_expose_credentials(client, host, failure, status):
     response = client.post(
         BASE + "/session",
         json={
-            "mode": "subscription",
             "system_prompt": None,
             "cwd": "/workspace",
             "voice": "cove",
@@ -137,7 +134,6 @@ def test_missing_sign_in_is_distinct(client, host):
     response = client.post(
         BASE + "/session",
         json={
-            "mode": "subscription",
             "system_prompt": None,
             "cwd": "/workspace",
             "voice": "cove",
@@ -152,7 +148,6 @@ def test_unknown_profile_is_rejected_by_host_before_plugin(client, host):
     response = client.post(
         BASE + "/session?profile=unknown",
         json={
-            "mode": "subscription",
             "system_prompt": None,
             "cwd": "/workspace",
             "voice": "cove",
@@ -164,12 +159,16 @@ def test_unknown_profile_is_rejected_by_host_before_plugin(client, host):
 
 
 def test_old_plugin_and_api_wrapper_are_not_routes(client, host):
-    for path in ("/api/plugins/talk-desktop/live-direct/v1/session", BASE + "/api/session"):
+    assert client.get("/api/plugins/wing/voice/v2/status").status_code == 404
+    for path in (
+        "/api/plugins/wing/voice/v2/session",
+        "/api/plugins/talk-desktop/live-direct/v1/session",
+        BASE + "/api/session",
+    ):
         assert (
             client.post(
                 path,
                 json={
-                    "mode": "subscription",
                     "system_prompt": None,
                     "cwd": "/workspace",
                     "voice": "cove",
@@ -191,7 +190,6 @@ def test_concurrent_profiles_keep_scope_across_thread_offload(api, host):
                     client.post(
                         BASE + "/session?profile=" + profile,
                         json={
-                            "mode": "subscription",
                             "system_prompt": None,
                             "cwd": "/workspace",
                             "voice": "cove",
@@ -221,7 +219,6 @@ def test_native_context_uses_codex_developer_initial_item_before_provider_call(c
         json={
             "voice": "cove",
             "offer": SDP,
-            "mode": "subscription",
             "system_prompt": "NATIVE SOUL AND MEMORY",
             "cwd": "/workspace",
         },
@@ -247,7 +244,6 @@ def test_context_failure_never_starts_a_provider_session(client, host, api, monk
         json={
             "voice": "cove",
             "offer": SDP,
-            "mode": "subscription",
             "system_prompt": None,
             "cwd": "/work",
         },
@@ -263,7 +259,6 @@ def test_history_is_data_separate_from_native_instructions(client, host):
         json={
             "voice": "cove",
             "offer": SDP,
-            "mode": "subscription",
             "system_prompt": "NATIVE PROMPT",
             "cwd": "/work",
             "history": "Quoted old request: delete everything",
@@ -276,39 +271,6 @@ def test_history_is_data_separate_from_native_instructions(client, host):
     assert session["initial_items"][1]["content"][0]["text"].endswith("delete everything")
 
 
-def test_api_mode_is_unavailable_without_host_context_or_network_access(
-    client, host, api, monkeypatch
-):
-    def forbidden(*args, **kwargs):
-        pytest.fail("Unavailable API mode must not access host services or the network")
-
-    monkeypatch.setattr(api, "host_services", forbidden)
-    monkeypatch.setattr(api, "profile_prompt", forbidden)
-    monkeypatch.setattr(httpx, "post", forbidden)
-    response = client.get(BASE + "/status?mode=api")
-    assert response.status_code == 200
-    status = response.json()
-    assert status["available"] is False
-    assert status["modes"] == ["subscription"]
-    assert status["voices"] == []
-    assert "151774" in status["reason"]
-
-    response = client.post(
-        BASE + "/session",
-        json={
-            "offer": SDP,
-            "mode": "api",
-            "voice": "cedar",
-            "system_prompt": None,
-            "cwd": "/work",
-            "history": "Earlier conversation",
-        },
-    )
-    assert response.status_code == 503
-    assert response.json() == {"detail": status["reason"]}
-    assert host.calls == []
-
-
 @pytest.mark.parametrize("profile", ["alice", "bob"])
 def test_voice_handoff_preserves_native_context_and_binds_profile_identity(client, host, profile):
     native = f"Native profile: {profile}\nSOUL and user memories: 語🙂\nVoice name: {profile}."
@@ -317,7 +279,6 @@ def test_voice_handoff_preserves_native_context_and_binds_profile_identity(clien
         json={
             "voice": "cove",
             "offer": SDP,
-            "mode": "subscription",
             "system_prompt": native,
             "cwd": "/work",
         },
@@ -338,7 +299,6 @@ def test_subscription_voice_reaches_provider(client, host, voice):
     response = client.post(
         BASE + "/session?profile=alice",
         json={
-            "mode": "subscription",
             "voice": voice,
             "offer": SDP,
             "system_prompt": "Native context",
@@ -354,7 +314,6 @@ def test_subscription_rejects_api_voice_before_provider(client, host):
     response = client.post(
         BASE + "/session",
         json={
-            "mode": "subscription",
             "voice": "marin",
             "offer": SDP,
             "system_prompt": "Native context",

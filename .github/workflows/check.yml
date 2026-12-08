@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: NousResearch/hermes-agent
-          ref: 8d7061f1a74980a7549356a4e5e57b603475ddf0
+          ref: a4658c5285d668723c8bb39c496a420f779ab61a
           path: .hermes-source
           persist-credentials: false
       - run: python3 -m venv .venv

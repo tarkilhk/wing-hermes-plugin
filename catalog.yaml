@@ -23,6 +23,6 @@ description: >-
   Uses Hermes prompt and voice helpers, including undocumented imports disclosed
   in the README. No telemetry, stored credentials or plugin self-updater.
 known_issues:
-  - Requires the matching Wing Android client. Email cards need a Wing build with wing-email-draft rendering; other clients see the tool fields/reference as text.
+  - Requires a matching Wing Android client. Native email cards require the in-process Hermes gateway and the profile's conversation.cards grant.
   - Voice context uses undocumented Hermes prompt-inspection and voice helpers that can change; admission validation reports these imports for reviewer inspection.
-  - Live subscription voice requires a profile sign-in with voice access. OpenAI API voice is unavailable pending host-owned per-call instructions/voice support in NousResearch/hermes-agent#151774. Email drafts require neither.
+  - Live voice uses a ChatGPT subscription and requires a profile sign-in with voice access. Email drafts work without that sign-in.

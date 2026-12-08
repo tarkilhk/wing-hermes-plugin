@@ -16,7 +16,7 @@ through your Hermes backend.
 
 ## Install
 
-Use current upstream Hermes (at least 0.23.0) with its dashboard/gateway available
+Use current upstream Hermes (at least 0.23.6) with its dashboard/gateway available
 to Wing, plus a matching Wing app build.
 
 ```sh
@@ -34,25 +34,22 @@ hermes --profile work plugins enable wing
 
 Restart the serving Hermes process if its plugin-loading workflow requires it.
 
-For voice, select **ChatGPT subscription** in Wing. It needs an OpenAI Codex
-sign-in with voice access in that Hermes profile.
-In **App settings → Voice → GPT-Live voice**, choose the voice for the next call.
+GPT-Live uses your ChatGPT subscription. Sign in to OpenAI Codex with voice
+access in that Hermes profile.
+In Wing’s **App settings → Voice → GPT-Live voice**, choose the voice for the next call.
 The plugin passes the selection without changing the Hermes profile configuration.
 Subscription supports the nine standard ChatGPT voices.
 Spoken exchanges are not yet saved as complete Hermes conversation turns.
-
-OpenAI API voice is unavailable pending [Hermes #151774](https://github.com/NousResearch/hermes-agent/issues/151774).
-Hermes's session exchange needs per-call instructions and voice parameters before
-Wing can offer this mode through it. The plugin does not read raw API keys.
 
 Fresh voice context requires the conversation's working directory to match the
 selected Hermes profile's configured `terminal.cwd`. Other directories are rejected
 before inspection. An existing native prompt snapshot needs no fresh inspection.
 
-For email cards, enable the `wing_email` toolset and ask Hermes to draft an email.
-Hermes must use the draft tool and include its card reference. Drafts stay in the
-selected profile, and older cards retain their original text after revisions.
-The plugin never sends email.
+For email cards, grant Wing the `conversation.cards` capability when Hermes
+prompts for consent, enable the `wing_email` toolset, and ask Hermes to draft an
+email in a private chat. The standard in-process gateway posts the card after
+the turn. Drafts stay in the selected profile, and earlier cards retain their
+original text after revisions. The plugin never sends email.
 
 ## Credits
 

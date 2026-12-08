@@ -5,8 +5,8 @@ This document describes the two features of the [Wing plugin](../README.md).
 ## Email draft card contract
 
 Ask Hermes to draft an email. With `wing` enabled and the `wing_email` toolset
-available, `wing_email_draft` stores a draft and returns the card reference that
-Hermes includes in its reply. Wing displays recipient, cc/bcc, subject and body.
+available, `wing_email_draft` stores a draft and posts its card to the private
+conversation through the Hermes gateway. Wing displays recipient, cc/bcc, subject and body.
 Tap the envelope-arrow icon to choose an email app; edit and send there.
 Opening the chooser never sends email or marks a draft as sent.
 
@@ -23,14 +23,22 @@ No automatic expiry, approval or delivery state is added. Fields are rejected,
 never clipped: up to 50 addresses per field (320 characters each), subject up to
 4,096 UTF-8 bytes and body up to 65,536 UTF-8 bytes.
 
-The response's `card` is a fenced `wing-email-draft` block containing JSON
-`{"id":"d_<32 lowercase hex digits>","version":1}`. Wing fetches exactly that
-version from `GET /api/plugins/wing/drafts/v1/{id}/versions/{version}?profile=work`.
+The native card has a `wing-email-draft` directive with the saved ID and version.
+Its display text is generic. Wing fetches exactly that version from
+`GET /api/plugins/wing/drafts/v1/{id}/versions/{version}?profile=work`.
 The endpoint is authenticated by Hermes and uses its selected profile; missing
 versions return 404. Old cards keep their old text after a revision. The full
 payload is handed off without truncation, though each email app controls its own
-compose behavior. Plain email prose and other clients do not become native cards;
-the model must use the tool and include its returned reference.
+compose behavior. The tool response reports whether Hermes queued the card. If
+delivery fails or is uncertain, the saved version can still be read with
+`wing_email_draft_read`. A retry of draft creation can create another version
+or another draft.
+
+Card delivery requires a running in-process Hermes gateway and the
+`conversation.cards` grant in the profile. For an existing installation,
+run `hermes plugins enable wing` interactively in that profile to review its
+grants. The isolated plugin host refuses card posting. Other clients can display
+the card's generic text. Older Wing cards still read the version they reference.
 
 ## Voice context and responsibilities
 
@@ -67,21 +75,15 @@ request body.
 
 | Request | Meaning |
 | --- | --- |
-| `GET /api/plugins/wing/voice/v2/status?profile=work&mode=subscription` | Transport availability, supported voices and integration capabilities; no provider call |
-| `POST /api/plugins/wing/voice/v2/session?profile=work` | Body `{"offer":"<SDP>","mode":"subscription","system_prompt":null,"cwd":"/workspace","history":"quoted recent chat","voice":"cove"}`; exchanges SDP once using Hermes's signed-in provider API |
+| `GET /api/plugins/wing/voice/v3/status?profile=work` | Read transport availability, supported subscription voices and integration capabilities. |
+| `POST /api/plugins/wing/voice/v3/session?profile=work` | Exchange SDP once using Hermes's signed-in provider API. Body `{"offer":"<SDP>","system_prompt":null,"cwd":"/workspace","history":"quoted recent chat","voice":"cove"}`. |
 
-Successful negotiation returns `ok`, `contractVersion: 2`, `answer` (SDP),
-the selected mode and protocol (`codex-live-v3`), `handoff: client`, model and voice.
+Status reports `contractVersion: 3` and `authOwner: hermes-profile` without a provider call.
+Successful negotiation returns `ok`, `contractVersion: 3`, `answer` (SDP),
+`protocol: codex-live-v3`, `handoff: client`, model and voice.
 Errors preserve authorization/rate-limit status without exposing provider bodies.
 A status success does not prove sign-in or account voice access. No provider
-request is retried automatically. Route/version changes are clean changes; the
-old `talk-desktop` endpoints are not aliases.
-
-API-mode status returns `available: false`, an empty voice list and a reason linked
-to [Hermes #151774](https://github.com/NousResearch/hermes-agent/issues/151774).
-The advertised `modes` list contains only `subscription`. API session requests
-return 503 before preparing context or accessing host/provider services. API mode
-will ship once Hermes's host-owned exchange supports per-call instructions and voice.
+request is retried automatically. Use a matching Wing app build for this contract.
 
 ## Data and trust
 

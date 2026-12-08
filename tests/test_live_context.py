@@ -96,12 +96,11 @@ def test_subscription_recalls_native_profile_context():
                 assert login.status_code == 200, "Dashboard sign-in failed"
                 await pc.setLocalDescription(await pc.createOffer())
                 response = await client.post(
-                    "/api/plugins/wing/voice/v2/session",
+                    "/api/plugins/wing/voice/v3/session",
                     params={"profile": config["profile"]},
                     json={
                         "offer": pc.localDescription.sdp,
                         "voice": "cove",
-                        "mode": "subscription",
                         "system_prompt": None,
                         "cwd": config.get("cwd", ""),
                         "history": "",

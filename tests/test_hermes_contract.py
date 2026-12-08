@@ -27,7 +27,7 @@ def installed_plugin(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(source)
     from hermes_cli import plugin_provider_requests as provider
     from hermes_cli.plugin_isolation import import_user_code
-    from tools import voice_live
+    from speech.voice import live as voice_live
 
     installed = tmp_path / "plugins/wing"
     shutil.copytree(ROOT / "dashboard", installed / "dashboard")
@@ -73,6 +73,11 @@ def installed_plugin(tmp_path, monkeypatch):
 
 def test_installed_plugin_uses_native_signer_and_voice_policy(installed_plugin):
     api, _, sent, voice_live = installed_plugin
+    status = api.status()
+    assert status["contractVersion"] == 3
+    assert status["available"] is True
+    assert status["voices"] == list(api.SUBSCRIPTION_VOICES)
+    assert sent == []
     token = PROFILE.set("alice")
     try:
         result = asyncio.run(
@@ -80,7 +85,6 @@ def test_installed_plugin_uses_native_signer_and_voice_policy(installed_plugin):
                 api.SessionOffer(
                     voice="cove",
                     offer=SDP,
-                    mode="subscription",
                     system_prompt="Native saved context",
                     cwd="/workspace",
                 )
@@ -107,7 +111,6 @@ def test_native_host_refuses_undeclared_sign_in(installed_plugin):
                 api.SessionOffer(
                     voice="cove",
                     offer=SDP,
-                    mode="subscription",
                     system_prompt="Native saved context",
                     cwd="/workspace",
                 )

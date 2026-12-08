@@ -19,7 +19,7 @@ the installable plugin, documentation and license notices, plus a SHA-256 file.
 CI runs the same checks and builds the archive. The package is not a PyPI wheel.
 CI also checks the real Hermes plugin loader, manifest reader, signed-request
 helper and voice-instruction builder at commit
-`8d7061f1a74980a7549356a4e5e57b603475ddf0`. To run that check locally, set
+`a4658c5285d668723c8bb39c496a420f779ab61a`. To run that check locally, set
 `HERMES_SOURCE_ROOT` to a checkout of that commit before running pytest. Credentials,
 profile configuration and the network are fixtures; the check neither signs in
 nor contacts a provider. Without that variable, the native-contract tests skip.

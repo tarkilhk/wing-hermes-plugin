@@ -11,11 +11,10 @@ import sys
 import traceback
 import uuid
 from pathlib import Path
-from typing import Literal
 
 import httpx
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 router = APIRouter()
 # Hermes imports dashboard APIs as standalone files, outside the plugin package.
@@ -39,11 +38,6 @@ ENDPOINT = (
     "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"
 )
 MAX_SDP_BYTES = 128 * 1024
-API_MODE_UNAVAILABLE = (
-    "OpenAI API voice is unavailable until Hermes supports per-call instructions and voice "
-    "in its host-owned session exchange. Use ChatGPT subscription voice. "
-    "https://github.com/NousResearch/hermes-agent/issues/151774"
-)
 
 # Hermes supplies persona/delegation instructions. Only this subscription wire
 # contract and Wing's explicit separation of speech/task interruption live here.
@@ -89,18 +83,18 @@ SUBSCRIPTION_VOICES = (
 class SessionOffer(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    mode: Literal["subscription", "api"]
     system_prompt: str | None = Field(max_length=512 * 1024)
     cwd: str = Field(max_length=4096)
     history: str = Field(default="", max_length=24000)
     offer: str = Field(min_length=1, max_length=MAX_SDP_BYTES)
     voice: str = Field(min_length=1, max_length=64)
 
-    @model_validator(mode="after")
-    def validate_voice(self):
-        if self.mode == "subscription" and self.voice not in SUBSCRIPTION_VOICES:
-            raise ValueError("Choose a supported voice for this billing mode.")
-        return self
+    @field_validator("voice")
+    @classmethod
+    def validate_voice(cls, value: str) -> str:
+        if value not in SUBSCRIPTION_VOICES:
+            raise ValueError("Choose a supported ChatGPT subscription voice.")
+        return value
 
     @field_validator("offer")
     @classmethod
@@ -112,34 +106,31 @@ class SessionOffer(BaseModel):
 
 def host_services():
     from hermes_cli import plugin_provider_requests
-    from tools.voice_live import live_instructions
+    from speech.voice.live import live_instructions
 
     return plugin_provider_requests, live_instructions
 
 
-@router.get("/voice/v2/status")
-def status(mode: Literal["subscription", "api"]):
+@router.get("/voice/v3/status")
+def status():
     """Transport capability, not proof of account sign-in or voice entitlement."""
     available = False
     voices = []
-    if mode == "subscription":
-        try:
-            provider, instructions = host_services()
-            voices = list(SUBSCRIPTION_VOICES)
-            available = callable(provider.credentialed_provider_request) and callable(instructions)
-        except ImportError:
-            pass
+    try:
+        provider, instructions = host_services()
+        voices = list(SUBSCRIPTION_VOICES)
+        available = callable(provider.credentialed_provider_request) and callable(instructions)
+    except ImportError:
+        pass
     return {
-        "contractVersion": 2,
+        "contractVersion": 3,
         "available": available,
         "authOwner": "hermes-profile",
         "authProvider": "openai-codex",
-        "modes": ["subscription"],
         "model": MODEL,
         "voices": voices,
         "handoff": "client",
         "capabilities": {"profileContext": True, "historyAppend": False},
-        **({"reason": API_MODE_UNAVAILABLE} if mode == "api" else {}),
     }
 
 
@@ -153,7 +144,7 @@ def profile_prompt(body: SessionOffer) -> str:
     if not prompt:
         import hermes_cli
         from hermes_constants import get_hermes_home
-        from tools.environments.local import served_profile_child_env
+        from terminal_backends.local import served_profile_child_env
 
         configured = (config.get("terminal") or {}).get("cwd")
         if not isinstance(configured, str) or not configured.strip():
@@ -216,8 +207,6 @@ def startup_context(body):
 
 
 def negotiate(body: SessionOffer):
-    if body.mode == "api":
-        raise HTTPException(503, API_MODE_UNAVAILABLE)
     try:
         provider, instructions = host_services()
     except ImportError:
@@ -298,9 +287,8 @@ def negotiate(body: SessionOffer):
 def connection_result(body, answer):
     return {
         "ok": True,
-        "contractVersion": 2,
+        "contractVersion": 3,
         "answer": answer,
-        "mode": body.mode,
         "protocol": "codex-live-v3",
         "handoff": "client",
         "model": MODEL,
@@ -308,7 +296,7 @@ def connection_result(body, answer):
     }
 
 
-@router.post("/voice/v2/session")
+@router.post("/voice/v3/session")
 async def session(body: SessionOffer):
     # to_thread preserves Hermes's ContextVar profile scope. Never mutate
     # HERMES_HOME or serialize profiles behind a process-global lock.

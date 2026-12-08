@@ -126,7 +126,7 @@ def test_parent_preserves_host_runtime_import_paths_for_worker(api, tmp_path, mo
     personality.resolve_ephemeral_system_prompt = lambda _: ""
     constants = ModuleType("hermes_constants")
     constants.get_hermes_home = lambda: tmp_path / "profile"
-    local = ModuleType("tools.environments.local")
+    local = ModuleType("terminal_backends.local")
     local.served_profile_child_env = lambda **_: {
         k: v for k, v in os.environ.items() if k != "PYTHONPATH"
     }
@@ -148,9 +148,7 @@ def test_parent_preserves_host_runtime_import_paths_for_worker(api, tmp_path, mo
         return result
 
     monkeypatch.setattr(api.subprocess, "run", worker_probe)
-    body = api.SessionOffer(
-        voice="cove", offer=SDP, mode="subscription", system_prompt=None, cwd=str(tmp_path)
-    )
+    body = api.SessionOffer(voice="cove", offer=SDP, system_prompt=None, cwd=str(tmp_path))
     assert api.profile_prompt(body) == "native dependency available"
 
 
@@ -186,7 +184,7 @@ def test_fresh_context_only_inspects_configured_profile_directory(
     personality.resolve_ephemeral_system_prompt = lambda _: ""
     constants = ModuleType("hermes_constants")
     constants.get_hermes_home = lambda: configured
-    local = ModuleType("tools.environments.local")
+    local = ModuleType("terminal_backends.local")
     local.served_profile_child_env = lambda **_: {}
     for module in (native, config, personality, constants, local):
         monkeypatch.setitem(sys.modules, module.__name__, module)
@@ -197,9 +195,7 @@ def test_fresh_context_only_inspects_configured_profile_directory(
         return SimpleNamespace(stdout=json.dumps({"system_prompt": "Native context"}))
 
     monkeypatch.setattr(api.subprocess, "run", inspect)
-    body = api.SessionOffer(
-        voice="cove", offer=SDP, mode="subscription", system_prompt=None, cwd=str(paths[requested])
-    )
+    body = api.SessionOffer(voice="cove", offer=SDP, system_prompt=None, cwd=str(paths[requested]))
     if requested in {"configured", "alias"}:
         assert api.profile_prompt(body) == "Native context"
         assert calls == [{"cwd": str(configured)}]

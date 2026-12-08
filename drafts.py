@@ -128,10 +128,10 @@ _DESCRIPTION = """Create or revise an email draft for the user to open in their 
 Use whenever asked to draft/write an email. This only saves a draft, never sends it.
 Supply the complete to/cc/bcc/subject/body fields. Use plain addresses without names;
 unknown recipients may be left empty. To revise, supply draft_id and base_version
-from the previous result. Include the returned card verbatim in your final answer,
-OUTSIDE other code fences; Wing renders it as a readable draft with an open action.
-Do not reconstruct the reference or duplicate the body in Wing. Other clients may
-show the returned fields as ordinary text. Never claim the email was sent.
+from the previous result. Hermes queues the email card for this chat after the
+turn. Confirm the saved draft briefly. If card delivery failed or is unconfirmed,
+tell the user the draft was saved and show its content if they need it. Do not
+save another draft to retry the card. Never claim the email was sent.
 """
 _EMAIL_FIELDS = {
     **{name: {"type": "array", "items": {"type": "string"}} for name in ("to", "cc", "bcc")},
@@ -164,28 +164,62 @@ READ_SCHEMA = {
 }
 
 
-def _result(record):
-    reference = {key: record[key] for key in ("id", "version")}
-    return json.dumps(
-        {"card": "```wing-email-draft\n" + json.dumps(reference) + "\n```", **record},
-        ensure_ascii=False,
-    )
+def _post_draft_card(post_card, draft_id, version):
+    card_id = f"{draft_id}-v{version}"
+    card = {
+        "id": card_id,
+        "text": "Email draft saved. Open it in Wing to review.",
+        "directive": {
+            "name": "wing-email-draft",
+            "attrs": {"id": draft_id, "version": str(version)},
+        },
+    }
+    try:
+        receipt = post_card(card)
+    except RuntimeError:
+        # The stock card API reports refusals as receipts. Its isolated host
+        # raises RuntimeError because the card cannot reach the gateway.
+        return {
+            "status": "failed",
+            "reason": "Hermes cannot post draft cards from its isolated plugin host.",
+        }
+    if (
+        receipt.get("ok") is True
+        and receipt.get("card_id") == card_id
+        and receipt.get("status") in {"queued", "duplicate"}
+    ):
+        return {"status": receipt["status"]}
+    if receipt.get("ok") is False and receipt.get("certain") is not False:
+        return {
+            "status": "failed",
+            "reason": {
+                "consent_required": "Grant Wing’s conversation.cards capability in this profile.",
+                "no_conversation": "Hermes has no eligible conversation for this draft card.",
+                "group_not_allowed": "Draft cards are available in private chats.",
+            }.get(receipt.get("error"), "Hermes declined the draft card."),
+        }
+    return {"status": "unconfirmed"}
 
 
-def create_draft(args, **_):
+def create_draft(args, *, post_card, **_):
     try:
         record = DraftStore().save(
             {key: args.get(key) for key in _EMAIL_FIELDS},
             args.get("draft_id"),
             args.get("base_version"),
         )
-        return _result(record)
     except DraftError as exc:
         return json.dumps({"error": str(exc)})
+    return json.dumps(
+        {**record, "card_delivery": _post_draft_card(post_card, record["id"], record["version"])},
+        ensure_ascii=False,
+    )
 
 
 def read_draft(args, **_):
     try:
-        return _result(DraftStore().read(args.get("draft_id"), args.get("version")))
+        return json.dumps(
+            DraftStore().read(args.get("draft_id"), args.get("version")), ensure_ascii=False
+        )
     except DraftError as exc:
         return json.dumps({"error": str(exc)})
