@@ -60,6 +60,26 @@ COMPONENTS = {
         ["label", "options"],
     ),
 }
+
+
+def supports_client(name, version):
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", str(version))
+    return name == "wing" and match is not None and tuple(map(int, match.groups())) >= (1, 5, 0)
+
+
+def presentation_guidance(info):
+    if not supports_client(info.get("client"), info.get("client_version")):
+        return ""
+    return (
+        "When wing_present_ui is available, use it for a decision the user wants to make "
+        "from concrete options, including choosing several preferences together. Present "
+        "the options in a saved Wing form. Load wing:interactive-answer or discover the tool "
+        "if needed. Use clarify when missing information blocks work already underway or "
+        "a free-text answer is needed. Give facts, explanations, requested recommendations "
+        "and explicit text-only replies in chat."
+    )
+
+
 SCHEMA = {
     "name": "wing_present_ui",
     "description": WHEN
@@ -201,13 +221,7 @@ def _json(value):
 
 def present(args, *, ctx, session_id=None, session_key=None, **_):
     client = ctx.turn_client() or {}
-    version = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", str(client.get("version", "")))
-    if (
-        client.get("name") != "wing"
-        or not version
-        or tuple(map(int, version.groups())) < (1, 5, 0)
-        or not session_id
-    ):
+    if not supports_client(client.get("name"), client.get("version")) or not session_id:
         return _json({"error": "This turn has no Wing renderer. Answer the user in chat."})
     if not _text(args.get("summary"), 360):
         return _json({"error": "Supply a short summary of the decision."})

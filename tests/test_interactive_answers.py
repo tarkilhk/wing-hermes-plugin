@@ -96,12 +96,18 @@ def test_model_can_discover_when_to_load_the_plugin_skill():
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     skills = []
+    sections = []
     ctx = SimpleNamespace(
+        register_system_prompt_section=lambda name, render, **kwargs: sections.append(render),
         register_skill=lambda name, path, **meta: skills.append((name, path, meta)),
         register_tool=lambda **tool: None,
         post_card=lambda *args, **kwargs: {},
     )
     module.register(ctx)
+    [guidance] = sections
+    assert guidance({"client": "desktop", "client_version": "4.0.0"}) == ""
+    assert guidance({"client": "wing", "client_version": "1.4.2"}) == ""
+    assert "wing_present_ui" in guidance({"client": "wing", "client_version": "1.5.0"})
     [(name, skill_path, meta)] = skills
     assert name == "interactive-answer"
     assert meta["description"] == answers.WHEN

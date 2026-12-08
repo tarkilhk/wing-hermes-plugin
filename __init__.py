@@ -5,8 +5,11 @@ from functools import partial
 
 def register(ctx):
     from .drafts import CREATE_SCHEMA, READ_SCHEMA, create_draft, read_draft
-    from .interactive_answers import SCHEMA, SKILL, WHEN, present
+    from .interactive_answers import SCHEMA, SKILL, WHEN, present, presentation_guidance
 
+    ctx.register_system_prompt_section(
+        "wing.interactive-answers", presentation_guidance, position="after_memory", max_chars=650
+    )
     ctx.register_skill(
         "interactive-answer",
         SKILL,

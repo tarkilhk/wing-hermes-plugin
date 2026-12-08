@@ -7,7 +7,10 @@ This document describes the features of the [Wing plugin](../README.md).
 The model discovers `wing:interactive-answer` in the skill index when the
 `wing_present_ui` tool is available. A fact, explanation, recommendation or
 request for prose calls for a text answer. A decision with concrete options
-can use a form. The agent chooses the questions, options and groupings. Wing
+can use a form. A short instruction in new Wing sessions tells Hermes to
+offer a saved form when the user wants to choose, and to use its built-in
+`clarify` tool when missing information blocks work already under way.
+The agent chooses the questions, options and groupings. Wing
 supplies each picker's value binding and the action that submits all answers.
 
 For each call the plugin validates a bounded tree of Column, Text and
