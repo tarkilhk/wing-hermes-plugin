@@ -72,12 +72,14 @@ def presentation_guidance(info):
     if not supports_client(info.get("client"), info.get("client_version")):
         return ""
     return (
-        "When wing_present_ui is available, use it for a decision the user wants to make "
-        "from concrete options, including choosing several preferences together. Present "
-        "the options in a saved Wing form. Load wing:interactive-answer or discover the tool "
-        "if needed. Use clarify when missing information blocks work already underway or "
-        "a free-text answer is needed. Give facts, explanations, requested recommendations "
-        "and explicit text-only replies in chat."
+        "When the user asks to pick from concrete options, first call wing_present_ui. "
+        "A request to use or summarize their choices afterward still starts with a saved "
+        "form. For example, choosing a train fare and optional extras belongs in one form. "
+        "If the tool is deferred, find wing_present_ui with tool_search, then invoke it "
+        "with tool_call. The wing:interactive-answer skill describes how to compose the form. "
+        "Use clarify for a missing prerequisite to work already underway. Answer facts, "
+        "explanations, requested recommendations and explicit text-only requests in chat. "
+        "If the form cannot be delivered, continue in chat."
     )
 
 
