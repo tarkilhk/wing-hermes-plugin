@@ -1,6 +1,30 @@
 # Plugin reference
 
-This document describes the two features of the [Wing plugin](../README.md).
+This document describes the features of the [Wing plugin](../README.md).
+
+## Interactive answer contract
+
+The model discovers `wing:interactive-answer` in the skill index when the
+`wing_present_ui` tool is available. A fact, explanation, recommendation or
+request for prose calls for a text answer. A decision with concrete options
+can use a form. The agent chooses the questions, options and groupings. Wing
+supplies each picker's value binding and the action that submits all answers.
+
+For each call the plugin validates a bounded tree of Column, Text and
+ChoicePicker components and stores an immutable A2UI 1.0 document in the
+owning Hermes profile. A native `wing-interactive-answer` card carries its ID.
+The profile-scoped dashboard routes under
+`/api/plugins/wing/answers/v1/{session_id}/{surface_id}` read the document
+with GET, record a versioned A2UI event with POST to `/action`, and acknowledge
+the resulting Hermes chat admission with POST to `/receipt`. The event contains
+the selected option IDs. Hermes receives a follow-up in the originating chat
+using the human-readable labels from the stored document. A retry reuses the
+same submission ID. The plugin rejects choice IDs outside the original options
+and a conflicting second submission.
+
+The skill generator and contract tests use Google's Python Agent SDK. The
+installed plugin uses the Python standard library for its answer schema and
+storage. Rendering uses the corresponding Wing Android release.
 
 ## Email draft card contract
 
