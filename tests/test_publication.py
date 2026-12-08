@@ -64,7 +64,11 @@ def publication(tmp_path, monkeypatch):
 def test_catalog_derives_version_capabilities_and_pins_screenshot(publication):
     entry = publication.entry
     assert entry["version"] == "0.3.0"
-    assert entry["capabilities"]["provides_tools"] == ["wing_email_draft", "wing_email_draft_read"]
+    assert entry["capabilities"]["provides_tools"] == [
+        "wing_email_draft",
+        "wing_email_draft_read",
+        "wing_present_ui",
+    ]
     assert SHA in entry["screenshots"][0]
     assert yaml.safe_load(publication.catalog.entry_yaml(entry)) == entry
     with pytest.raises(ValueError, match="commit hash"):

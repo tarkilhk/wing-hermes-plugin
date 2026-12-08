@@ -91,10 +91,18 @@ def test_tool_registration_card_and_exact_read_without_voice_credentials(store, 
         return accept_card(card)
 
     module.register(
-        SimpleNamespace(register_tool=lambda **kwargs: calls.append(kwargs), post_card=post_card)
+        SimpleNamespace(
+            register_skill=lambda name, path: None,
+            register_tool=lambda **kwargs: calls.append(kwargs),
+            post_card=post_card,
+        )
     )
     monkeypatch.setattr(sys.modules[f"{spec.name}.drafts"], "DraftStore", lambda: store)
-    assert [call["name"] for call in calls] == ["wing_email_draft", "wing_email_draft_read"]
+    assert [call["name"] for call in calls] == [
+        "wing_email_draft",
+        "wing_email_draft_read",
+        "wing_present_ui",
+    ]
     assert all("check_fn" not in call and "requires_env" not in call for call in calls)
     payload = fields("x" * 12000)
     result = json.loads(calls[0]["handler"](payload))

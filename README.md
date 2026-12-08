@@ -62,3 +62,13 @@ Both projects are MIT-licensed; their attribution is preserved in
 See the [plugin reference](docs/PLUGIN_REFERENCE.md) for data handling, API details
 and limitations, or [development and publication](docs/DEVELOPMENT.md) for tests,
 release automation and catalog submission.
+
+## Interactive answers
+
+Wing 1.5 and later can show an interactive answer from an enabled `wing_answers`
+toolset in a private chat. Grant the plugin the Hermes `conversation.cards`
+capability. The submitting model can load `wing:interactive-answer` and present
+choices when the user needs to make a decision. The form appears after the turn.
+Sending choices records a version 1.0 A2UI action in this profile and sends its
+readable values back to the same chat. The originating chat owns the stored
+surface and reply. Rendering a saved form never submits it.

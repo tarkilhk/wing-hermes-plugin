@@ -28,6 +28,9 @@ def test_release_is_deterministic_and_loads_without_desktop_dependencies(tmp_pat
     assert manifest["requires_auth"] == ["openai-codex"]
     api = load_api(installed)
     assert {route.path for route in api.router.routes} == {
+        "/answers/v1/{session_id}/{surface_id}",
+        "/answers/v1/{session_id}/{surface_id}/action",
+        "/answers/v1/{session_id}/{surface_id}/receipt",
         "/voice/v3/status",
         "/voice/v3/session",
         "/drafts/v1/{draft_id}/versions/{version}",

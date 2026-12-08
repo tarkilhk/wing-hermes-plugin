@@ -13,6 +13,8 @@ FILES = (
     "plugin.yaml",
     "__init__.py",
     "drafts.py",
+    "interactive_answers.py",
+    "skills/interactive-answer/SKILL.md",
     "dashboard/manifest.json",
     "dashboard/plugin_api.py",
     "dashboard/context_worker.py",

@@ -33,6 +33,46 @@ def email_draft(draft_id: str, version: int):
         raise HTTPException(exc.code, str(exc)) from None
 
 
+_answer_spec = importlib.util.spec_from_file_location(
+    "wing_interactive_answers_api",
+    Path(__file__).resolve().parent.parent / "interactive_answers.py",
+)
+_answers = importlib.util.module_from_spec(_answer_spec)
+_answer_spec.loader.exec_module(_answers)
+
+
+@router.get("/answers/v1/{session_id}/{surface_id}")
+def interactive_answer(session_id: str, surface_id: str):
+    try:
+        return _answers.read_answer(session_id, surface_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from None
+
+
+@router.post("/answers/v1/{session_id}/{surface_id}/action")
+def submit_answer(session_id: str, surface_id: str, message: dict):
+    try:
+        return _answers.record_action(session_id, surface_id, message)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)[:600]) from None
+
+
+class AnswerReceipt(BaseModel):
+    admission_id: str = Field(min_length=1, max_length=256)
+
+
+@router.post("/answers/v1/{session_id}/{surface_id}/receipt")
+def confirm_answer(session_id: str, surface_id: str, receipt: AnswerReceipt):
+    try:
+        return _answers.confirm_delivery(session_id, surface_id, receipt.admission_id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from None
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
 MODEL = "gpt-live-1-codex"
 ENDPOINT = (
     "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"
