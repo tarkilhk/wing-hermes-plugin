@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 from contextlib import closing
-from functools import lru_cache
+from datetime import datetime
 from pathlib import Path
 
 CATALOG_ID = "https://tarkilhk.github.io/Wing/catalogs/answers/v1"
@@ -16,22 +16,67 @@ WHEN = (
     "or adjust several related preferences. Answer facts, explanations, requests for your "
     "recommendation, and text-only requests directly."
 )
+
+
+def _object(properties, required):
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": False,
+    }
+
+
+def _string(limit):
+    return {"type": "string", "minLength": 1, "maxLength": limit}
+
+
+def _component(kind, properties, required):
+    return _object(
+        {"component": {"const": kind}, "id": _string(48), **properties},
+        ["component", "id", *required],
+    )
+
+
+COMPONENTS = {
+    "Column": _component(
+        "Column",
+        {"children": {"type": "array", "items": _string(48), "minItems": 1, "maxItems": 47}},
+        ["children"],
+    ),
+    "Text": _component("Text", {"text": _string(1200)}, ["text"]),
+    "ChoicePicker": _component(
+        "ChoicePicker",
+        {
+            "label": _string(180),
+            "variant": {"type": "string", "enum": ["mutuallyExclusive", "multipleSelection"]},
+            "options": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 24,
+                "items": _object({"label": _string(200), "value": _string(80)}, ["label", "value"]),
+            },
+        },
+        ["label", "options"],
+    ),
+}
 SCHEMA = {
     "name": "wing_present_ui",
     "description": WHEN
-    + " Load wing:interactive-answer for the layout syntax. Only use for a real decision.",
-    "parameters": {
-        "type": "object",
-        "properties": {
-            "summary": {
-                "type": "string",
-                "description": "Short readable description of the decision.",
+    + " Load wing:interactive-answer for examples. Wing binds the pickers and submits their values.",
+    "parameters": _object(
+        {
+            "summary": _string(360),
+            "components": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 48,
+                "description": "A2UI components in a tree with a Column named root.",
+                "items": {"anyOf": list(COMPONENTS.values())},
             },
-            "surface": {"type": "string", "description": "One Wing A2UI Express composition."},
         },
-        "required": ["summary", "surface"],
-        "additionalProperties": False,
-    },
+        ["summary", "components"],
+    ),
 }
 
 
@@ -39,68 +84,60 @@ class AnswerError(ValueError):
     pass
 
 
-@lru_cache(maxsize=1)
-def processor():
-    from a2ui.core.basic_catalog import BasicCatalog
-    from a2ui.core.schema import ProtocolVersion
-    from a2ui.processor.catalog_providers import InMemoryCatalogProvider
-    from a2ui.processor.processor import A2uiRequestProcessor
-
-    document = BasicCatalog(ProtocolVersion.V1_0).to_json()
-    document.update(
-        {
-            "$id": CATALOG_ID,
-            "catalogId": CATALOG_ID,
-            "title": "Wing answers",
-            "description": "Decisions in a private Wing chat.",
-            "instructions": "",
-            "functions": {},
-        }
-    )
-    document["components"] = {
-        key: document["components"][key] for key in ("Column", "Text", "ChoicePicker")
-    }
-    return A2uiRequestProcessor(catalogs=[InMemoryCatalogProvider(document).load()])
-
-
 def _text(value, limit):
     return isinstance(value, str) and 0 < len(value.strip()) <= limit and len(value) <= limit
 
 
-def compile_answer(source):
-    from a2ui.parser.messages import to_message_dicts
-
-    if not _text(source, 16000):
-        raise AnswerError("Supply a complete surface under 16000 characters.")
-    parts = processor().parse_response(source.strip(), wrapped=source.strip().startswith("<a2ui>"))
-    if len(parts) != 1 or not hasattr(parts[0], "a2ui"):
-        raise AnswerError("Supply exactly one A2UI Express block.")
-    messages = to_message_dicts(parts[0].a2ui)
-    if len(messages) != 1 or "createSurface" not in messages[0]:
-        raise AnswerError("Create one complete surface.")
-    body = messages[0]["createSurface"]
-    nodes = body.get("components", [])
-    if not 2 <= len(nodes) <= 48:
-        raise AnswerError(
-            "Supply a group containing at least one picker, using at most 48 components."
-        )
+def compile_answer(components):
+    if not isinstance(components, list) or not 2 <= len(components) <= 48:
+        raise AnswerError("Supply 2 to 48 components.")
+    if len(_json(components)) > 24000:
+        raise AnswerError("Shorten the form to 24000 characters.")
+    nodes = []
+    for component in components:
+        if not isinstance(component, dict):
+            raise AnswerError("Each component must be an object.")
+        kind = component.get("component")
+        if not isinstance(kind, str):
+            raise AnswerError("Each component needs a component type.")
+        schema = COMPONENTS.get(kind)
+        if (
+            not schema
+            or not set(component) <= schema["properties"].keys()
+            or not set(schema["required"]) <= set(component)
+        ):
+            raise AnswerError("Use the documented properties for Column, Text and ChoicePicker.")
+        nodes.append(dict(component))
     fields = {}
     for node in nodes:
         kind, key = node["component"], node["id"]
-        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,47}", key) or key.startswith("wingReserved"):
+        if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,47}", key):
             raise AnswerError(
                 "Use short, distinct alphanumeric component IDs starting with a letter."
             )
         if kind == "ChoicePicker":
-            if not _text(node.get("label"), 180):
+            if not _text(node.get("label"), 180) or "${" in node["label"]:
                 raise AnswerError(f"{key} needs a short question in label.")
             options = node.get("options")
             if not isinstance(options, list) or not 2 <= len(options) <= 24:
                 raise AnswerError(f"{key} needs between 2 and 24 options.")
             labels = {}
+            if node.get("variant", "mutuallyExclusive") not in (
+                "multipleSelection",
+                "mutuallyExclusive",
+            ):
+                raise AnswerError(f"{key} has an unknown selection variant.")
             for option in options:
+                if not isinstance(option, dict) or option.keys() != {"label", "value"}:
+                    raise AnswerError(f"{key} options need a label and value.")
                 val, label = option.get("value"), option.get("label")
-                if not _text(val, 80) or not _text(label, 200) or val in labels:
+                if (
+                    not _text(val, 80)
+                    or not _text(label, 200)
+                    or val in labels
+                    or "${" in label
+                    or "${" in val
+                ):
                     raise AnswerError(f"{key} needs distinct option values and readable labels.")
                 labels[val] = label
             multiple = node.get("variant") == "multipleSelection"
@@ -122,6 +159,8 @@ def compile_answer(source):
             node.update(id=key, component=kind, text=value)
         elif kind == "Column" and isinstance(node.get("children"), list):
             children = node["children"]
+            if not 1 <= len(children) <= 47:
+                raise AnswerError(f"{key} must contain between 1 and 47 children.")
             node.clear()
             node.update(id=key, component=kind, children=children)
         else:
@@ -173,7 +212,7 @@ def present(args, *, ctx, session_id=None, session_key=None, **_):
     if not _text(args.get("summary"), 360):
         return _json({"error": "Supply a short summary of the decision."})
     try:
-        nodes, fields = compile_answer(args.get("surface"))
+        nodes, fields = compile_answer(args.get("components"))
     except (ValueError, TypeError, KeyError) as exc:
         return _json({"error": str(exc)[:1000]})
     identity = _json([session_id, args["summary"], nodes])
@@ -212,20 +251,25 @@ def read_answer(session_id, key):
 
 
 def record_action(session_id, key, message):
-    from a2ui.core.schema import RendererToAgentMessage
-
-    # Check the whole v1.0 wire envelope before looking up application fields.
-    from pydantic import TypeAdapter
-
-    TypeAdapter(RendererToAgentMessage).validate_python(message)
-    action = message.get("action", {})
+    action = message.get("action")
     if (
-        message.get("version") != "1.0"
+        message.keys() != {"version", "action"}
+        or message.get("version") != "1.0"
+        or not isinstance(action, dict)
+        or not {"name", "surfaceId", "sourceComponentId", "timestamp", "context"} <= action.keys()
         or action.get("surfaceId") != key
         or action.get("name") != "submit"
         or action.get("sourceComponentId") != "root"
+        or not isinstance(action.get("context"), dict)
+        or action["context"].keys() != {"answers"}
     ):
         raise AnswerError("The submission does not belong to this interactive answer.")
+    try:
+        timestamp = datetime.fromisoformat(action["timestamp"].replace("Z", "+00:00"))
+        if timestamp.tzinfo is None:
+            raise ValueError
+    except (ValueError, TypeError, AttributeError):
+        raise AnswerError("Supply the time of the action with a time zone.") from None
     answers = action.get("context", {}).get("answers")
     with closing(_database()) as db, db:
         db.execute("BEGIN IMMEDIATE")

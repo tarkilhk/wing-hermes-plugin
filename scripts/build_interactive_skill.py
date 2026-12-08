@@ -3,11 +3,16 @@
 import sys
 from pathlib import Path
 
+from a2ui.core.basic_catalog import BasicCatalog
+from a2ui.core.schema import ProtocolVersion
+from a2ui.inference_formats.direct_json import DirectJsonFormatFactory
+from a2ui.processor.catalog_providers import InMemoryCatalogProvider
+from a2ui.processor.processor import A2uiRequestProcessor
 from a2ui.skill import SkillGenerator
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from interactive_answers import SKILL, WHEN, processor  # noqa: E402
+from interactive_answers import CATALOG_ID, COMPONENTS, SKILL, WHEN  # noqa: E402
 
 GUIDE = """# Interactive answers in Wing
 
@@ -20,18 +25,17 @@ clarification, use the existing clarification flow.
 For example, “Which migration plan is cheapest?” deserves a direct answer.
 “Help me choose a rollout and rollback plan” can use two related pickers.
 Keep option IDs and values grounded in the conversation or a tool result.
-Use a single short summary and call wing_present_ui once with the Express
-source as its surface argument. The example below is the argument content.
-Keep all A2UI syntax inside the tool call. Wing supplies the submit control.
+Call wing_present_ui once with a short summary and an array of component objects.
+Wing binds each picker to its answers and supplies the submit action. For example:
 
-```
-root = Column([rollout, rollback])
-rollout = ChoicePicker(label="Rollout", options=[{"value":"canary","label":"Canary"},{"value":"phased","label":"Phased"}], value=$/answers/rollout)
-rollback = ChoicePicker(label="Rollback triggers", variant="multipleSelection", options=[{"value":"errors","label":"Error rate"},{"value":"latency","label":"Latency"}], value=$/answers/rollback)
+```json
+{"summary":"Choose a rollout and monitoring signals","components":[
+  {"id":"root","component":"Column","children":["rollout","signals"]},
+  {"id":"rollout","component":"ChoicePicker","label":"Rollout","options":[{"value":"canary","label":"Canary"},{"value":"phased","label":"Phased"}]},
+  {"id":"signals","component":"ChoicePicker","label":"Monitoring signals","variant":"multipleSelection","options":[{"value":"errors","label":"Error rate"},{"value":"latency","label":"Latency"}]}
+]}
 ```
 
-Use root Column, literal Text, and one or more labeled ChoicePickers with static
-options. For each picker bind value to $/answers/ followed by its component ID.
 Use additional Column groups when they clarify the decision. Correct a field
 error using the tool's explanation. A queued or duplicate delivery receipt
 means the card will appear after this turn. Keep the final chat reply brief.
@@ -42,7 +46,23 @@ the user's original request. A choice does not authorize unrelated actions.
 
 
 def generate():
-    skill = SkillGenerator(processor().format).generate_catalog_skill()
+    catalog = BasicCatalog(ProtocolVersion.V1_0).to_json()
+    catalog.update(
+        {
+            "$id": CATALOG_ID,
+            "catalogId": CATALOG_ID,
+            "title": "Wing answers",
+            "description": "Private chat decisions",
+            "instructions": "",
+            "$defs": {},
+            "components": COMPONENTS,
+            "functions": {},
+        }
+    )
+    fmt = A2uiRequestProcessor(
+        [InMemoryCatalogProvider(catalog).load()], format_factory=DirectJsonFormatFactory()
+    ).format
+    skill = SkillGenerator(fmt).generate_catalog_skill(include_examples=False)
     return (
         "---\nname: interactive-answer\ndescription: "
         + WHEN

@@ -11,5 +11,3 @@ provides_tools:
   - wing_email_draft
   - wing_email_draft_read
   - wing_present_ui
-python_dependencies:
-  - a2ui-agent-sdk==0.13.0

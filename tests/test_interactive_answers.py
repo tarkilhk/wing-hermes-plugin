@@ -12,8 +12,15 @@ _spec = importlib.util.spec_from_file_location(
 )
 answers = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(answers)
-EXAMPLE = """root = Column([scope])
-scope = ChoicePicker(label="Project scope", options=[{"label":"API","value":"api"},{"label":"UI","value":"ui"}], value=$/answers/scope)"""
+EXAMPLE = [
+    {"id": "root", "component": "Column", "children": ["scope"]},
+    {
+        "id": "scope",
+        "component": "ChoicePicker",
+        "label": "Project scope",
+        "options": [{"label": "API", "value": "api"}, {"label": "UI", "value": "ui"}],
+    },
+]
 
 
 def test_round_trip_and_replay(api, tmp_path, monkeypatch):
@@ -31,7 +38,7 @@ def test_round_trip_and_replay(api, tmp_path, monkeypatch):
         turn_client=lambda: {"name": "wing", "version": "1.5.0"},
         post_card=lambda card, **kw: cards.append(card) or {"ok": True},
     )
-    args = {"summary": "Pick a scope", "surface": EXAMPLE}
+    args = {"summary": "Pick a scope", "components": EXAMPLE}
     key = json.loads(answers.present(args, ctx=ctx, session_id="origin"))["surface_id"]
     assert json.loads(answers.present(args, ctx=ctx, session_id="origin"))["surface_id"] == key
     assert cards[0] == cards[1]
@@ -50,6 +57,11 @@ def test_round_trip_and_replay(api, tmp_path, monkeypatch):
             "context": {"answers": {"scope": ["api"]}},
         },
     }
+    from a2ui.core.schema import AgentToRendererMessage, RendererToAgentMessage
+    from pydantic import TypeAdapter
+
+    TypeAdapter(AgentToRendererMessage).validate_python(document)
+    TypeAdapter(RendererToAgentMessage).validate_python(event)
     sent = client.post(path + "/action", json=event)
     assert sent.status_code == 200, sent.text
     assert sent.json() == {"event": event, "submission_id": key, "text": "Project scope: API"}
