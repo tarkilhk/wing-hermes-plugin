@@ -44,8 +44,9 @@ at `"id": "root"`, and optional `data` merged into `dataModel`.
     `filterable`), `CheckBox`, `Slider`, `DateTimeInput`
   - **Action:** `Button` (`event` or `openUrl` with `http://`/`https://`)
   - **Layout:** `Column`, `Row`, `List`, `Card`, `Tabs`, `Modal`, `Divider`
-  - **Display & media:** `Text` (`h1`-`h5`, `body`, `caption`), `Icon`,
-    `Image`, `AudioPlayer`, `Video` (all media URLs must be `http://` or `https://`)
+  - **Display & media:** `Text` (`body`, `caption`; use single-line Markdown `#`–`#####`
+    prefixes in `text` for headings), `Icon`, `Image`, `AudioPlayer`, `Video` (all media
+    URLs must be `http://` or `https://`)
 - **Wing 1.5.x (v1 catalog):** supports ONLY `Column` (as `root`), `Text`, and
   `ChoicePicker` (no free-text or number fields).
 - **Bindings & submission:** Wing automatically binds every input component's
@@ -59,7 +60,7 @@ at `"id": "root"`, and optional `data` merged into `dataModel`.
 ```json
 {"summary":"Log your latest body measurements","components":[
   {"id":"root","component":"Column","children":["title","row1","waist","measuredOn","fasted","notes"]},
-  {"id":"title","component":"Text","variant":"h3","text":"Enter any measurements you took today"},
+  {"id":"title","component":"Text","text":"### Enter any measurements you took today"},
   {"id":"row1","component":"Row","children":["weight","bodyFat"]},
   {"id":"weight","component":"TextField","label":"Weight (kg)","placeholder":"e.g. 70.5","variant":"number","required":true,"weight":1},
   {"id":"bodyFat","component":"TextField","label":"Body fat (%)","placeholder":"e.g. 16.2","variant":"number","weight":1},
@@ -89,7 +90,7 @@ at `"id": "root"`, and optional `data` merged into `dataModel`.
   {"id":"body","component":"Column","children":["header","details","divider","actions"]},
   {"id":"header","component":"Row","align":"center","children":["icon","heading"]},
   {"id":"icon","component":"Icon","name":"event"},
-  {"id":"heading","component":"Text","variant":"h3","text":"Kyoto Ryokan · Dec 18–20"},
+  {"id":"heading","component":"Text","text":"### Kyoto Ryokan · Dec 18–20"},
   {"id":"details","component":"Text","variant":"body","text":"2 nights, breakfast included, free cancellation until Dec 15."},
   {"id":"divider","component":"Divider"},
   {"id":"actions","component":"Row","justify":"end","children":["confirmBtn","linkBtn"]},

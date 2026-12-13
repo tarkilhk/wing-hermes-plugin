@@ -7,9 +7,11 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 import yaml
-from a2ui.core.schema import AgentToRendererMessage, RendererToAgentMessage
+from a2ui.core.basic_catalog import BasicCatalog
+from a2ui.core.schema import AgentToRendererMessage, ProtocolVersion, RendererToAgentMessage
 from conftest import ROOT, make_app
 from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator
 from pydantic import TypeAdapter
 
 _spec = importlib.util.spec_from_file_location(
@@ -30,6 +32,17 @@ EXAMPLE = [
 
 _AGENT_ADAPTER = TypeAdapter(AgentToRendererMessage)
 _RENDERER_ADAPTER = TypeAdapter(RendererToAgentMessage)
+_BASIC_V1_CATALOG = BasicCatalog(ProtocolVersion.V1_0)
+
+
+def _assert_basic_catalog_v1_valid(nodes):
+    for node in nodes:
+        schema = _BASIC_V1_CATALOG.resolved_component_schema(node["component"])
+        errors = list(Draft202012Validator(schema).iter_errors(node))
+        assert not errors, (
+            f"Component {node['id']} ({node['component']}) failed A2UI v1.0 BasicCatalog "
+            f"validation: {[e.message for e in errors]}"
+        )
 
 
 def _wire_db(api, tmp_path, monkeypatch):
@@ -767,6 +780,7 @@ def test_packaged_skill_matches_the_google_sdk_catalog_generator():
     for idx, raw in enumerate(examples):
         payload = json.loads(raw)
         nodes, fields = answers.compile_answer(payload["components"], catalog_version=2)
+        _assert_basic_catalog_v1_valid(nodes)
         _AGENT_ADAPTER.validate_python(
             {
                 "version": "1.0",
@@ -824,3 +838,166 @@ def test_v2_action_accepts_catalog_id_emitted_by_a2ui_flutter(api, tmp_path, mon
     assert ok.json()["text"] == "Note: 70.5"
     bad = dict(ev, action={**ev["action"], "catalogId": "https://evil.example/cat"})
     assert client.post(path + "/action", json=bad).status_code == 422
+
+
+def test_text_heading_variants_normalize_to_spec_valid_markdown():
+    components = [
+        {"id": "root", "component": "Column", "children": ["t1", "t2", "t3", "t4", "t5", "t6"]},
+        {"id": "t1", "component": "Text", "variant": "h1", "text": "Title"},
+        {"id": "t2", "component": "Text", "variant": "h3", "text": "Corner measurements"},
+        {"id": "t3", "component": "Text", "variant": "h2", "text": "## Already prefixed"},
+        {"id": "t4", "component": "Text", "variant": "h4", "text": "Line 1\nLine 2"},
+        {"id": "t5", "component": "Text", "variant": "body", "text": "Body text"},
+        {"id": "t6", "component": "Text", "variant": "caption", "text": "Caption text"},
+    ]
+    nodes, _ = answers.compile_answer(components, catalog_version=2)
+    _assert_basic_catalog_v1_valid(nodes)
+    by_id = {n["id"]: n for n in nodes}
+    assert by_id["t1"] == {"id": "t1", "component": "Text", "text": "# Title"}
+    assert by_id["t2"] == {"id": "t2", "component": "Text", "text": "### Corner measurements"}
+    assert by_id["t3"] == {"id": "t3", "component": "Text", "text": "## Already prefixed"}
+    assert by_id["t4"] == {"id": "t4", "component": "Text", "text": "Line 1\nLine 2"}
+    assert by_id["t5"]["variant"] == "body"
+    assert by_id["t6"]["variant"] == "caption"
+
+    with pytest.raises(answers.AnswerError):
+        answers.compile_answer(
+            [
+                {"id": "root", "component": "Column", "children": ["bad"]},
+                {"id": "bad", "component": "Text", "variant": "h6", "text": "Nope"},
+            ],
+            catalog_version=2,
+        )
+
+
+def test_all_18_v2_components_pass_basic_catalog_v1_schema():
+    components = [
+        {
+            "id": "root",
+            "component": "Tabs",
+            "tabs": [
+                {"title": "Inputs", "child": "inputsCol"},
+                {"title": "Display", "child": "displayCard"},
+            ],
+        },
+        {
+            "id": "inputsCol",
+            "component": "Column",
+            "children": ["heading", "row1", "chk", "sld", "dt", "pick", "submitBtn"],
+        },
+        {"id": "heading", "component": "Text", "text": "### Measurements"},
+        {"id": "row1", "component": "Row", "children": ["w", "h"]},
+        {"id": "w", "component": "TextField", "label": "Width", "variant": "number", "weight": 1},
+        {"id": "h", "component": "TextField", "label": "Height", "variant": "number", "weight": 1},
+        {"id": "chk", "component": "CheckBox", "label": "Photo taken", "value": False},
+        {"id": "sld", "component": "Slider", "label": "Score", "min": 1, "max": 5, "steps": 4},
+        {"id": "dt", "component": "DateTimeInput", "label": "Visit date", "enableDate": True},
+        {
+            "id": "pick",
+            "component": "ChoicePicker",
+            "label": "Room",
+            "displayStyle": "chips",
+            "options": [{"label": "Corner", "value": "corner"}, {"label": "Cab", "value": "cab"}],
+        },
+        {
+            "id": "submitBtn",
+            "component": "Button",
+            "variant": "primary",
+            "child": "submitLbl",
+            "action": {"event": {"name": "submit"}},
+        },
+        {"id": "submitLbl", "component": "Text", "text": "Send"},
+        {"id": "displayCard", "component": "Card", "child": "displayList"},
+        {
+            "id": "displayList",
+            "component": "List",
+            "children": ["ico", "div", "img", "aud", "vid", "mod"],
+        },
+        {"id": "ico", "component": "Icon", "name": "camera"},
+        {"id": "div", "component": "Divider", "axis": "horizontal"},
+        {"id": "img", "component": "Image", "url": "https://example.com/pic.png"},
+        {"id": "aud", "component": "AudioPlayer", "url": "https://example.com/a.mp3"},
+        {"id": "vid", "component": "Video", "url": "https://example.com/v.mp4"},
+        {"id": "mod", "component": "Modal", "trigger": "modTrig", "content": "modBody"},
+        {"id": "modTrig", "component": "Text", "text": "Open"},
+        {"id": "modBody", "component": "Text", "variant": "caption", "text": "Details"},
+    ]
+    nodes, _ = answers.compile_answer(components, catalog_version=2)
+    _assert_basic_catalog_v1_valid(nodes)
+
+
+def test_compacted_session_lineage_resolves_read_action_and_receipt(api, tmp_path, monkeypatch):
+    _wire_db(api, tmp_path, monkeypatch)
+    ctx = _ctx("1.6.0")
+    key = json.loads(
+        answers.present(
+            {
+                "summary": "Curtain measurements",
+                "components": [
+                    {"id": "root", "component": "Column", "children": ["w"]},
+                    {"id": "w", "component": "TextField", "label": "Width", "variant": "number"},
+                ],
+            },
+            ctx=ctx,
+            session_id="seg2",
+        )
+    )["surface_id"]
+
+    lineages = {
+        "seg1": ["seg1", "seg2", "seg3"],
+        "seg2": ["seg1", "seg2", "seg3"],
+        "seg3": ["seg1", "seg2", "seg3"],
+        "fork1": ["fork1"],
+        "other": ["other"],
+    }
+
+    class FakeSessionDB:
+        def __init__(self, *, read_only=False):
+            assert read_only is True
+            self.closed = False
+
+        def get_compression_lineage(self, sid):
+            return lineages.get(sid, [sid])
+
+        def close(self):
+            self.closed = True
+
+    hermes_state_mod = ModuleType("hermes_state")
+    hermes_state_mod.SessionDB = FakeSessionDB
+    monkeypatch.setitem(sys.modules, "hermes_state", hermes_state_mod)
+
+    client = TestClient(make_app(api))
+    # Original logical session ID (seg1) and later compacted tip (seg3) can read the seg2 card.
+    assert client.get(f"/api/plugins/wing/answers/v1/seg1/{key}").status_code == 200
+    assert client.get(f"/api/plugins/wing/answers/v1/seg3/{key}").status_code == 200
+    # Unrelated or forked sessions remain isolated (404).
+    assert client.get(f"/api/plugins/wing/answers/v1/other/{key}").status_code == 404
+    assert client.get(f"/api/plugins/wing/answers/v1/fork1/{key}").status_code == 404
+
+    ev = {
+        "version": "1.0",
+        "action": {
+            "surfaceId": key,
+            "name": "submit",
+            "timestamp": "2026-12-13T08:15:00Z",
+            "sourceComponentId": "root",
+            "context": {"answers": {"w": "245"}},
+        },
+    }
+    # Action and receipt succeed via seg1 (pre-compaction ID) or seg3 (post-compaction tip).
+    res = client.post(f"/api/plugins/wing/answers/v1/seg1/{key}/action", json=ev)
+    assert res.status_code == 200, res.text
+    assert res.json()["text"] == "Width: 245"
+    rec = client.post(
+        f"/api/plugins/wing/answers/v1/seg3/{key}/receipt", json={"admission_id": "adm-9"}
+    )
+    assert rec.status_code == 200, rec.text
+    assert rec.json() == {"admission_id": "adm-9"}
+    assert (
+        client.post(f"/api/plugins/wing/answers/v1/other/{key}/action", json=ev).status_code == 404
+    )
+
+    # Fails closed when SessionDB cannot be imported or raises.
+    monkeypatch.delitem(sys.modules, "hermes_state")
+    assert client.get(f"/api/plugins/wing/answers/v1/seg1/{key}").status_code == 404
+    assert client.get(f"/api/plugins/wing/answers/v1/seg2/{key}").status_code == 200

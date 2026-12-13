@@ -44,7 +44,14 @@ JUSTIFY_VALUES = (
     "stretch",
 )
 ALIGN_VALUES = ("start", "center", "end", "stretch")
-TEXT_VARIANTS = ("h1", "h2", "h3", "h4", "h5", "body", "caption")
+TEXT_VARIANTS = ("body", "caption")
+_LEGACY_TEXT_HEADING_PREFIXES = {
+    "h1": "#",
+    "h2": "##",
+    "h3": "###",
+    "h4": "####",
+    "h5": "#####",
+}
 TEXT_FIELD_VARIANTS = ("shortText", "longText", "number", "obscured")
 BUTTON_VARIANTS = ("default", "primary", "borderless")
 IMAGE_FITS = ("contain", "cover", "fill", "none", "scaleDown")
@@ -1083,7 +1090,16 @@ def compile_answer(components, *, catalog_version=2):
             if "${" in value:
                 raise AnswerError("Use literal text without expressions.")
             variant = raw.get("variant")
-            if variant is not None and variant not in TEXT_VARIANTS:
+            if variant in _LEGACY_TEXT_HEADING_PREFIXES:
+                # A2UI v1.0 BasicCatalog only allows variant 'body' or 'caption' and
+                # renders headings from single-line Markdown '#' prefixes in text.
+                hashes = _LEGACY_TEXT_HEADING_PREFIXES[variant]
+                if "\n" not in value and not value.lstrip().startswith("#"):
+                    prefixed = f"{hashes} {value}"
+                    if len(prefixed) <= limit:
+                        value = prefixed
+                variant = None
+            elif variant is not None and variant not in TEXT_VARIANTS:
                 raise AnswerError(f"{key} has an unknown Text variant.")
             node = {"id": key, "component": kind, "text": value}
             if catalog_version >= 2:
@@ -1317,11 +1333,44 @@ def present(args, *, ctx, session_id=None, session_key=None, **_):
     return _json({"surface_id": key, "delivery": receipt})
 
 
+def _same_compression_lineage(requested_session_id, stored_session_id):
+    if requested_session_id == stored_session_id:
+        return True
+    try:
+        from hermes_state import SessionDB
+    except Exception:
+        return False
+    session_db = None
+    try:
+        session_db = SessionDB(read_only=True)
+        if stored_session_id in session_db.get_compression_lineage(requested_session_id):
+            return True
+        return requested_session_id in session_db.get_compression_lineage(stored_session_id)
+    except Exception:
+        return False
+    finally:
+        if session_db is not None:
+            try:
+                session_db.close()
+            except Exception:
+                pass
+
+
+def _find_answer_row(db, columns, key, session_id):
+    row = db.execute(
+        f"SELECT session_id,{columns} FROM answers WHERE id=?",
+        (key,),
+    ).fetchone()
+    if not row:
+        return None
+    if row[0] != session_id and not _same_compression_lineage(session_id, row[0]):
+        return None
+    return row[1:]
+
+
 def read_answer(session_id, key):
     with closing(_database()) as db:
-        row = db.execute(
-            "SELECT document,response FROM answers WHERE id=? AND session_id=?", (key, session_id)
-        ).fetchone()
+        row = _find_answer_row(db, "document,response", key, session_id)
     if not row:
         raise LookupError("Interactive answer unavailable in this chat.")
     return {"document": json.loads(row[0]), "response": json.loads(row[1]) if row[1] else None}
@@ -1482,10 +1531,7 @@ def record_action(session_id, key, message):
 
     with closing(_database()) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute(
-            "SELECT document,fields,response FROM answers WHERE id=? AND session_id=?",
-            (key, session_id),
-        ).fetchone()
+        row = _find_answer_row(db, "document,fields,response", key, session_id)
         if not row:
             raise LookupError("Interactive answer unavailable in this chat.")
         document = json.loads(row[0])
@@ -1585,9 +1631,7 @@ def confirm_delivery(session_id, key, admission_id):
         raise AnswerError("Expected a Hermes admission receipt.")
     with closing(_database()) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        row = db.execute(
-            "SELECT response FROM answers WHERE id=? AND session_id=?", (key, session_id)
-        ).fetchone()
+        row = _find_answer_row(db, "response", key, session_id)
         if not row or not row[0]:
             raise LookupError("Submitted choices unavailable.")
         response = json.loads(row[0])
