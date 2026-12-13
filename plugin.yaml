@@ -11,3 +11,7 @@ provides_tools:
   - wing_email_draft
   - wing_email_draft_read
   - wing_present_ui
+provides_hooks:
+  - on_session_delete
+  - on_session_open
+  - pre_llm_call
