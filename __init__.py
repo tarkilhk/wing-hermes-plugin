@@ -13,6 +13,7 @@ def register(ctx):
         presentation_guidance,
         turn_guidance,
     )
+    from .quota_history import ensure_poller_started, record_from_cache
     from .wing_sessions import record_session_delete, record_session_open
 
     ctx.register_system_prompt_section(
@@ -23,8 +24,11 @@ def register(ctx):
     )
     if hasattr(ctx, "register_hook"):
         ctx.register_hook("pre_llm_call", partial(turn_guidance, ctx=ctx))
+        ctx.register_hook("post_llm_call", record_from_cache)
+        ctx.register_hook("on_session_end", record_from_cache)
         ctx.register_hook("on_session_open", record_session_open)
         ctx.register_hook("on_session_delete", record_session_delete)
+    ensure_poller_started()
     ctx.register_skill(
         "interactive-answer",
         SKILL,

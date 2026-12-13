@@ -156,6 +156,15 @@ def test_register_hooks_includes_session_open_and_delete(monkeypatch):
     module.register(ctx)
 
     ws = sys.modules[f"{pkg_name}.wing_sessions"]
-    assert set(hooks) == {"pre_llm_call", "on_session_open", "on_session_delete"}
+    qh = sys.modules[f"{pkg_name}.quota_history"]
+    assert set(hooks) == {
+        "pre_llm_call",
+        "post_llm_call",
+        "on_session_open",
+        "on_session_end",
+        "on_session_delete",
+    }
     assert hooks["on_session_open"] is ws.record_session_open
     assert hooks["on_session_delete"] is ws.record_session_delete
+    assert hooks["post_llm_call"] is qh.record_from_cache
+    assert hooks["on_session_end"] is qh.record_from_cache

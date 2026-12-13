@@ -144,6 +144,25 @@ The authenticated, profile-scoped dashboard route
 `GET /api/plugins/wing/sessions/v1?profile=work` returns
 `{"session_ids": [...]}` sorted lexicographically.
 
+## Provider quota history
+
+The plugin records provider quota windows and prepaid credit balances in a
+profile-local SQLite store (`plugin-data/wing/quota_history.db`), automatically
+pruned to a 30-day rolling window:
+
+- Passively snapshots Hermes's in-memory `account_usage_cache` on
+  `post_llm_call` and `on_session_end` (zero extra provider requests, deduplicated
+  within 5 minutes unless utilization moves by at least 1%, credits move by at
+  least $0.01, or `resets_at_ms` changes).
+- Runs a lightweight read-only background poller every 30 minutes per active
+  profile (`WING_QUOTA_POLL_INTERVAL_S`, set `0` to disable polling) so window
+  resets and external usage are captured continuously.
+
+The authenticated, profile-scoped dashboard route
+`GET /api/plugins/wing/quota-history/v1?profile=work&days=7` returns
+`{"contractVersion": 1, "days": 7, "pollIntervalSeconds": 1800, "retentionDays": 30, "series": [...]}`.
+No credentials, headers, or prompts are stored.
+
 ## Data and trust
 
 The plugin sends SDP, the native profile prompt, recent chat and voice policy to
@@ -152,9 +171,11 @@ plugin responses contain no credential or account headers. Audio travels over
 Wing's negotiated WebRTC connection. Email draft fields are stored in the active profile’s `plugin-data/wing/email-drafts.db`.
 They remain until that profile data is removed; plugin updates do not erase them.
 The authenticated profile can read any draft ID in its store. Drafts are not tied
-to a mail account or restricted to one conversation. This plugin stores no audio, transcripts,
-credentials or usage records. It must run inside the authenticated Hermes host,
-not as a separately exposed unauthenticated FastAPI service.
+to a mail account or restricted to one conversation. Provider quota snapshots
+(provider slug, window percent, reset timestamp, and credit balance) are stored
+in the active profile's `plugin-data/wing/quota_history.db` and pruned to 30 days.
+This plugin stores no audio, transcripts, or credentials. It must run inside the
+authenticated Hermes host, not as a separately exposed unauthenticated FastAPI service.
 
 Subscription negotiation uses a provider-specific contract that can change.
 The plugin does not resolve raw API keys or perform an API-key SDP exchange.

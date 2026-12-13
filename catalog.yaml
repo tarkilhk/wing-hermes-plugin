@@ -16,7 +16,8 @@ description: >-
   Draft cards adapt arsiktech's hermes-draft-cards design (MIT); the voice integration
   builds on Synero's hermes-live-voice work (MIT).
   Disclosure: draft fields persist in the active profile's plugin-data/wing SQLite
-  database. Interactive forms and their A2UI responses also remain in profile-local plugin storage. Voice sends SDP, Hermes-built profile context and chat excerpts to
+  database. Interactive forms, their A2UI responses, and rolling 30-day provider
+  quota snapshots also remain in profile-local plugin storage. Voice sends SDP, Hermes-built profile context and chat excerpts to
   OpenAI/ChatGPT through Hermes-owned credentials. Fresh voice context starts a
   short-lived Python inspection subprocess that initializes configured Hermes
   memory extensions; it neither runs an agent turn nor saves chat history. Fresh

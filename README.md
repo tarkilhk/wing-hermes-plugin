@@ -21,6 +21,11 @@ through your Hermes backend.
 - **Wing session index:** tracks Hermes sessions created from Wing via
   `on_session_open` / `on_session_delete` hooks and exposes the profile-scoped
   list at `GET /api/plugins/wing/sessions/v1`.
+- **Provider quota history:** records rolling provider quota and credit
+  snapshots per profile in `plugin-data/wing/quota_history.db` (passively on
+  `post_llm_call` / `on_session_end` plus a configurable 30-minute read-only
+  background poll via `WING_QUOTA_POLL_INTERVAL_S`) and serves 7–30 day series
+  at `GET /api/plugins/wing/quota-history/v1`.
 
 ![Email draft card in Wing using fictional example.com addresses](docs/email-draft-preview.png)
 

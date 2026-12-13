@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 router = APIRouter()
@@ -84,6 +84,24 @@ _sessions_spec.loader.exec_module(_sessions)
 @router.get("/sessions/v1")
 def wing_sessions():
     return {"session_ids": _sessions.list_session_ids()}
+
+
+_quota_history_spec = importlib.util.spec_from_file_location(
+    "wing_quota_history_api",
+    Path(__file__).resolve().parent.parent / "quota_history.py",
+)
+_quota_history = importlib.util.module_from_spec(_quota_history_spec)
+_quota_history_spec.loader.exec_module(_quota_history)
+
+
+@router.get("/quota-history/v1")
+def wing_quota_history(
+    days: int = Query(7, ge=1, le=30),
+    provider: str | None = None,
+):
+    _quota_history.ensure_poller_started()
+    _quota_history.record_from_cache()
+    return _quota_history.query_history(days=days, provider=provider)
 
 
 MODEL = "gpt-live-1-codex"
