@@ -1,4 +1,4 @@
-name: Check, release and submit
+name: Check
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: wing-plugin-${{ github.ref }}
+  group: wing-plugin-check-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -28,8 +28,8 @@ jobs:
           persist-credentials: false
       - run: python3 -m venv .venv
       - run: .venv/bin/python -m pip install -r requirements-dev.txt
-      - run: .venv/bin/python -m ruff check dashboard tests scripts __init__.py drafts.py
-      - run: .venv/bin/python -m ruff format --check dashboard tests scripts __init__.py drafts.py
+      - run: .venv/bin/python -m ruff check dashboard tests scripts __init__.py drafts.py interactive_answers.py wing_sessions.py
+      - run: .venv/bin/python -m ruff format --check dashboard tests scripts __init__.py drafts.py interactive_answers.py wing_sessions.py
       - run: .venv/bin/python -m pytest
         env:
           HERMES_SOURCE_ROOT: ${{ github.workspace }}/.hermes-source
@@ -49,53 +49,3 @@ jobs:
         with:
           path: .
           hermes-ref: main
-
-  release:
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    needs: [check, admission]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    outputs:
-      sha: ${{ steps.release.outputs.sha }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - run: python3 -m pip install PyYAML==6.0.3
-      - name: Publish immutable version and artifacts
-        id: release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_SHA: ${{ github.sha }}
-        run: python3 scripts/release.py --sha "$RELEASE_SHA"
-
-  catalog:
-    needs: release
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ${{ needs.release.outputs.sha }}
-          path: .release-source
-          persist-credentials: false
-      - run: python3 -m pip install PyYAML==6.0.3
-      - name: Submit reviewed catalog pin
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.CATALOG_TOKEN }}
-          RELEASE_SHA: ${{ needs.release.outputs.sha }}
-        run: |
-          set -euo pipefail
-          if [ -z "$GH_TOKEN" ]; then
-            echo '::warning::CATALOG_TOKEN is not configured. GitHub release is published; automatic upstream PR submission needs this separate credential.'
-            echo 'Catalog submission needs the CATALOG_TOKEN Actions secret. The exact entry is attached to the release; the initial PR can be submitted with the local catalog command.' >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          gh api --include user | python3 -c 'import sys; print("".join(line for line in sys.stdin if line.lower().startswith(("x-oauth-scopes:", "x-accepted-oauth-scopes:"))), end="")'
-          gh api user --jq .login
-          gh api repos/tarkilhk/hermes-agent --jq '{full_name, permissions}'
-          python3 scripts/catalog.py submit --source .release-source --sha "$RELEASE_SHA" | tee -a "$GITHUB_STEP_SUMMARY"

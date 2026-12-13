@@ -407,3 +407,20 @@ def test_graphql_errors_fail_even_with_success_http_status(publication, monkeypa
     )
     with pytest.raises(RuntimeError, match="Creation is restricted"):
         publication.catalog.GitHub().request("POST", "graphql", {"query": "mutation {}"})
+
+
+def test_workflows_separate_ci_from_manual_release_and_catalog_submission():
+    check = yaml.safe_load((ROOT / ".github/workflows/check.yml").read_text())
+    release = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text())
+    check_on = check[True]
+    release_on = release[True]
+
+    assert set(check["jobs"]) == {"check", "admission"}
+    assert "push" in check_on and "pull_request" in check_on
+
+    assert set(release_on) == {"workflow_dispatch"}
+    submit_input = release_on["workflow_dispatch"]["inputs"]["submit_catalog"]
+    assert submit_input["type"] == "boolean"
+    assert submit_input["default"] is False
+    assert set(release["jobs"]) == {"check", "admission", "release", "catalog"}
+    assert "inputs.submit_catalog" in release["jobs"]["catalog"]["if"]

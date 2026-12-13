@@ -9,8 +9,8 @@ Run the commands below from the plugin repository root.
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-dev.txt
 .venv/bin/python -m pytest
-.venv/bin/python -m ruff check dashboard tests scripts __init__.py drafts.py
-.venv/bin/python -m ruff format --check dashboard tests scripts __init__.py drafts.py
+.venv/bin/python -m ruff check dashboard tests scripts __init__.py drafts.py interactive_answers.py wing_sessions.py
+.venv/bin/python -m ruff format --check dashboard tests scripts __init__.py drafts.py interactive_answers.py wing_sessions.py
 .venv/bin/python scripts/package.py
 ```
 
@@ -45,11 +45,19 @@ submits Hermes work nor writes chat history, and it closes the call afterward.
 
 ## Publication and updates
 
-Every push/PR runs lint, tests and package checks. Main also runs Hermes's official
-plugin validator against upstream main. On success, a new version in plugin.yaml
-automatically creates an immutable GitHub tag/release with ZIP, SHA-256 and catalog
-entry. Re-running CI can finish a draft release; published tags/assets never move.
-Bump plugin.yaml for the next release. A same-version main push does not repin it.
+Every push/PR runs lint, tests, package checks and Hermes's official plugin validator (`check.yml`). Pushing to `main` never cuts a release or opens an upstream PR on its own.
+
+Cutting a release and submitting the upstream Hermes catalog PR are explicit manual actions in `release.yml` (runnable from the GitHub UI or CLI/agent):
+
+```sh
+# 1. Publish the GitHub release (tag, ZIP, SHA-256, catalog entry) from main:
+gh workflow run release.yml --repo tarkilhk/wing-hermes-plugin --ref main
+
+# 2. Publish (or reuse the existing release for plugin.yaml's version) AND open/update the upstream Hermes catalog PR:
+gh workflow run release.yml --repo tarkilhk/wing-hermes-plugin --ref main -f submit_catalog=true
+```
+
+Bump `version` in `plugin.yaml` before cutting a new release. Re-running `release.yml` can finish a draft release or submit the catalog PR for an already-published version; published tags/assets never move, and a same-version run does not repin an existing tag.
 
 The catalog job maintains one open Wing PR from `tarkilhk/hermes-agent` to
 `NousResearch/hermes-agent`, advancing it to the latest published release while
