@@ -94,9 +94,13 @@ transports the profile prompt as a developer `initial_items` message for Codex
 subscription voice. It specifies
 delegation to Hermes. A startup handoff tells the live speaker to adopt the
 profile’s identity from its first reply, including a voice name recorded in native
-memory. The handoff adds no identity facts and preserves the complete native
-prompt. Recent chat is separate input data. Prompts are not silently truncated.
-Provider context limits can reject startup.
+memory. The handoff adds no identity facts. Because GPT-Live has no tools and
+delegates all actions to Hermes, the plugin always strips backend-only Hermes
+tool-use, skill-catalog, coding-agent and desktop/Wing UI guidance from the
+voice startup prompt — keeping SOUL/identity, memory and runtime context — and
+caps combined `initial_items` below Codex’s token ceiling so ChatGPT’s realtime
+endpoint never silently drops startup context on HTTP 201. Recent chat is
+separate input data.
 
 The fresh-profile inspector uses profile defaults, with a separate temporary
 session identity. It initializes configured memory extensions; it does not run a

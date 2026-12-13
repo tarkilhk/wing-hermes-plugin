@@ -310,6 +310,129 @@ def test_subscription_voice_reaches_provider(client, host, voice):
     assert response.json()["voice"] == voice
 
 
+def test_subscription_uses_gpt_live_1_1_codex(client, host, api):
+    response = client.post(
+        BASE + "/session?profile=alice",
+        json={
+            "voice": "cove",
+            "offer": SDP,
+            "system_prompt": "Native context",
+            "cwd": "/work",
+        },
+    )
+    assert response.status_code == 200
+    assert api.MODEL == "gpt-live-1.1-codex"
+    assert host.calls[0][2]["json"]["session"]["model"] == "gpt-live-1.1-codex"
+    assert response.json()["model"] == "gpt-live-1.1-codex"
+
+
+def test_startup_always_strips_backend_tool_skill_coding_and_surface_blocks(client, host, api):
+    prompt = (
+        "# Ari\n## Identity\nVoice name: Ari. User: Robert.\n\n"
+        "# Finishing the job\nKeep running tools until done.\n\n"
+        "# Parallel tool calls\nBatch independent tool calls.\n\n"
+        "You have persistent memory, carried across sessions.\nUse the memory tool.\n\n"
+        "## Mid-turn user steering\nWatch for out-of-band messages.\n\n"
+        "# Tool-use enforcement\nAlways call tools.\n\n"
+        "# Execution discipline\n<tool_persistence>\nPersist.\n</tool_persistence>\n"
+        "<missing_context>\nRead files.\n</missing_context>\n\n"
+        "You are a coding agent pairing with the user inside their codebase.\n\n"
+        "Gather context first:\n- Read files.\n\n"
+        "Make changes through the tools, not the chat:\n- Use patch.\n\n"
+        "Verify, and know when to stop:\n- Run tests.\n\n"
+        "Respect the user's repo: don't commit.\n\n"
+        "Workspace (snapshot at session start):\n- Root: /work\n\n"
+        "You are chatting inside the Hermes desktop app, a graphical chat surface.\n\n"
+        "Client surface: the user is chatting from the Wing Android app, NOT Hermes Desktop.\n"
+        "Use wing_present_ui for forms.\n\n"
+        "## Skills\nUse skills for tools.\n<available_skills>\n"
+        "- skill_x: long backend skill entry\n"
+        "</available_skills>\n"
+        "Only proceed without loading a skill if genuinely none are relevant to the task.\n\n"
+        "══════════════════════════════════════════════\n"
+        "USER PROFILE\nLikes concise answers and walnut cabinets.\n\n"
+        "# Hindsight Memory\nRecent project facts.\n\n"
+        "# Hermes runtime environment\nActive profile: butler\n"
+    )
+    history = (
+        "Current chat: Cabinet Plan. Hermes is idle.\n"
+        "Conversation history (context only):\n"
+        "user: Earlier note about SAPPHIRE-42.\n"
+        "assistant: We finalized SAPPHIRE-42 measurements."
+    )
+    response = client.post(
+        BASE + "/session?profile=alice",
+        json={
+            "voice": "cove",
+            "offer": SDP,
+            "system_prompt": prompt,
+            "cwd": "/work",
+            "history": history,
+        },
+    )
+    assert response.status_code == 200
+    items = host.calls[0][2]["json"]["session"]["initial_items"]
+    dev_text = items[0]["content"][0]["text"]
+    hist_text = items[1]["content"][0]["text"]
+    assert api._approx_tokens(dev_text) + api._approx_tokens(hist_text) <= (
+        api.INITIAL_ITEMS_TOKEN_BUDGET
+    )
+    assert "Voice name: Ari" in dev_text
+    assert "Likes concise answers and walnut cabinets." in dev_text
+    assert "# Hindsight Memory" in dev_text
+    assert "# Hermes runtime environment" in dev_text
+    assert api.VOICE_HANDOFF in dev_text
+    for forbidden in (
+        "# Finishing the job",
+        "# Parallel tool calls",
+        "You have persistent memory",
+        "## Mid-turn user steering",
+        "# Tool-use enforcement",
+        "# Execution discipline",
+        "<tool_persistence>",
+        "<missing_context>",
+        "You are a coding agent",
+        "Gather context first:",
+        "Make changes through the tools",
+        "Hermes desktop app",
+        "wing_present_ui",
+        "<available_skills>",
+        "Only proceed without loading a skill",
+    ):
+        assert forbidden not in dev_text
+    assert "SAPPHIRE-42 measurements." in hist_text
+
+
+def test_over_budget_history_keeps_header_and_newest_turns(client, host, api):
+    prompt = "# Ari\n" + ("identity fact " * 1500) + "\nMEMORY: User is Robert."
+    history = (
+        "Current chat: Long Chat. Hermes is idle.\n"
+        "Conversation history (context only):\n"
+        + ("user: old filler message\n" * 600)
+        + "assistant: Final latest answer 語🙂"
+    )
+    response = client.post(
+        BASE + "/session?profile=alice",
+        json={
+            "voice": "cove",
+            "offer": SDP,
+            "system_prompt": prompt,
+            "cwd": "/work",
+            "history": history,
+        },
+    )
+    assert response.status_code == 200
+    items = host.calls[0][2]["json"]["session"]["initial_items"]
+    dev_text = items[0]["content"][0]["text"]
+    hist_text = items[1]["content"][0]["text"]
+    assert api._approx_tokens(dev_text) + api._approx_tokens(hist_text) <= (
+        api.INITIAL_ITEMS_TOKEN_BUDGET
+    )
+    assert dev_text.endswith(api.VOICE_HANDOFF)
+    assert hist_text.startswith("Current chat: Long Chat. Hermes is idle.\n")
+    assert hist_text.endswith("assistant: Final latest answer 語🙂")
+
+
 def test_subscription_rejects_api_voice_before_provider(client, host):
     response = client.post(
         BASE + "/session",

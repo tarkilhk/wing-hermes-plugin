@@ -6,6 +6,7 @@ import asyncio
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import traceback
@@ -104,11 +105,44 @@ def wing_quota_history(
     return _quota_history.query_history(days=days, provider=provider)
 
 
-MODEL = "gpt-live-1-codex"
+MODEL = "gpt-live-1.1-codex"
 ENDPOINT = (
     "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"
 )
 MAX_SDP_BYTES = 128 * 1024
+# Codex enforces 8,192 estimated tokens across all initial_items; ChatGPT's
+# realtime backend silently drops startup context beyond that ceiling while
+# still returning HTTP 201. Keep combined initial_items safely below it.
+INITIAL_ITEMS_TOKEN_BUDGET = 7000
+MIN_HISTORY_TOKEN_RESERVE = 2000
+
+_SKILLS_BLOCK_RE = re.compile(
+    r"(?ms)(?:^## Skills\s*\n.*?)?<available_skills\b[^>]*>.*?</available_skills>"
+    r"(?:\s*Only proceed without loading a skill[^\n]*)?\s*"
+)
+_BACKEND_XML_BLOCKS_RE = re.compile(
+    r"(?ms)<(?P<tag>tool_persistence|mandatory_tool_use|act_dont_ask|prerequisite_checks|"
+    r"verification|external_state_verification|literal_preservation|missing_context)"
+    r"\b[^>]*>.*?</(?P=tag)>\s*"
+)
+_BACKEND_MD_SECTIONS_RE = re.compile(
+    r"(?ms)^(?:#{1,2} (?:Finishing the job|Parallel tool calls|Mid-turn user steering|"
+    r"Tool-use enforcement|Execution discipline)|"
+    r"Client surface: the user is chatting from the Wing Android app[^\n]*)"
+    r"\n.*?(?=^(?:#{1,2} |═{5,}|<[a-zA-Z_-]+>)|\Z)"
+)
+_BACKEND_TOOL_PARAGRAPHS_RE = re.compile(
+    r"(?m)^(?:You have persistent memory, carried across sessions|"
+    r"You are a coding agent pairing with the user inside their codebase\.|"
+    r"Gather context first:|"
+    r"Make changes through the tools, not the chat:|"
+    r"Verify, and know when to stop:|"
+    r"Respect the user's repo:|"
+    r"Workspace \(snapshot at session start|"
+    r"You are chatting inside the Hermes desktop app,)"
+    r"[^\n]*(?:\n(?!\n)[^\n]*)*\n*"
+)
+_HISTORY_MARKER = "Conversation history (context only):\n"
 
 # Hermes supplies persona/delegation instructions. Only this subscription wire
 # contract and Wing's explicit separation of speech/task interruption live here.
@@ -122,9 +156,9 @@ status using the user's words. Do not execute tools yourself.
 # Bind the live speaker to Hermes-owned identity/memory without parsing names or
 # inventing a second persona. Sent in startup context before audio can begin.
 VOICE_HANDOFF = """Voice handoff from Hermes:
-You are the voice of the Hermes profile above. Use its identity from your first reply. If its memory records a voice name, use that name when introducing yourself or answering who you are.
-Answer questions about the user from the supplied profile, memory and chat history. Say when a fact is missing.
-Follow the existing voice and delegation policies for speaking and tool work."""
+You are the live voice agent speaking directly with the user for the Hermes profile above. Use its identity from your first reply. If its memory records a voice name, use that name when introducing yourself or answering who you are.
+Answer questions about the user from the supplied profile, memory and chat history; delegate to Hermes when deeper memory, missing context, current facts, files or tool work are needed, and say when a fact is missing.
+Follow the existing voice and delegation policies for speaking and delegated work."""
 
 
 def valid_sdp(value: str) -> bool:
@@ -257,6 +291,96 @@ def profile_prompt(body: SessionOffer) -> str:
     return prompt + ("\n\n" + overlay if overlay else "")
 
 
+def _approx_tokens(text: str) -> int:
+    if not text:
+        return 0
+    return (len(text.encode("utf-8")) + 3) // 4
+
+
+def _trim_utf8_prefix(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _trim_utf8_suffix(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[-max_bytes:].decode("utf-8", errors="ignore")
+
+
+def _strip_backend_tool_guidance(base_prompt: str) -> str:
+    """Remove Hermes backend tool, skill, coding and desktop-UI instructions.
+
+    GPT-Live has no tools of its own and delegates all actions to Hermes; keeping
+    Hermes-internal tool/skill/surface instructions wastes startup token budget
+    and conflicts with the live voice delegation policy.
+    """
+    text = base_prompt
+    for pattern in (
+        _SKILLS_BLOCK_RE,
+        _BACKEND_XML_BLOCKS_RE,
+        _BACKEND_MD_SECTIONS_RE,
+        _BACKEND_TOOL_PARAGRAPHS_RE,
+    ):
+        text = pattern.sub("", text)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
+def _compact_prompt_for_voice(base_prompt: str, max_tokens: int) -> str:
+    """Fit the voice-scoped profile prompt within max_tokens, keeping head and tail."""
+    text = base_prompt
+    if _approx_tokens(text) <= max_tokens:
+        return text
+    max_bytes = max_tokens * 4
+    marker = "\n…\n"
+    marker_bytes = len(marker.encode("utf-8"))
+    if max_bytes <= marker_bytes:
+        return _trim_utf8_prefix(text, max_bytes)
+    head_bytes = int((max_bytes - marker_bytes) * 0.6)
+    tail_bytes = max_bytes - marker_bytes - head_bytes
+    return (
+        _trim_utf8_prefix(text, head_bytes).rstrip()
+        + marker
+        + _trim_utf8_suffix(text, tail_bytes).lstrip()
+    )
+
+
+def _trim_history_to_budget(history: str, max_tokens: int) -> str:
+    if not history or _approx_tokens(history) <= max_tokens:
+        return history
+    max_bytes = max_tokens * 4
+    idx = history.find(_HISTORY_MARKER)
+    if idx != -1:
+        prefix = history[: idx + len(_HISTORY_MARKER)]
+        prefix_bytes = len(prefix.encode("utf-8"))
+        if prefix_bytes < max_bytes:
+            body = history[idx + len(_HISTORY_MARKER) :]
+            return prefix + _trim_utf8_suffix(body, max_bytes - prefix_bytes)
+    return _trim_utf8_suffix(history, max_bytes)
+
+
+def _budget_initial_items(base_prompt: str, history: str) -> tuple[str, str]:
+    voice_base = _strip_backend_tool_guidance(base_prompt) or base_prompt
+    full_prompt = voice_base + "\n\n" + VOICE_HANDOFF
+    if _approx_tokens(full_prompt) + _approx_tokens(history) <= INITIAL_ITEMS_TOKEN_BUDGET:
+        return full_prompt, history
+
+    handoff_overhead = _approx_tokens("\n\n" + VOICE_HANDOFF)
+    history_reserve = min(_approx_tokens(history), MIN_HISTORY_TOKEN_RESERVE) if history else 0
+    base_budget = max(1, INITIAL_ITEMS_TOKEN_BUDGET - handoff_overhead - history_reserve)
+    compacted_base = _compact_prompt_for_voice(voice_base, base_budget)
+    prompt = compacted_base + "\n\n" + VOICE_HANDOFF
+    history_budget = max(0, INITIAL_ITEMS_TOKEN_BUDGET - _approx_tokens(prompt))
+    return prompt, _trim_history_to_budget(history, history_budget)
+
+
 def startup_context(body):
     try:
         prompt = profile_prompt(body)
@@ -274,7 +398,7 @@ def startup_context(body):
                 "location": frames[-1].name if frames else "profile_prompt",
             },
         ) from None
-    return prompt + "\n\n" + VOICE_HANDOFF
+    return prompt
 
 
 def negotiate(body: SessionOffer):
@@ -288,11 +412,12 @@ def negotiate(body: SessionOffer):
     try:
         # Built by Hermes in the request's profile scope. This is its native
         # voice policy/config, not a claim to export the agent's full context.
-        prompt = startup_context(body)
+        base_prompt = startup_context(body)
+        prompt, bounded_history = _budget_initial_items(base_prompt, body.history)
         policy = instructions() + "\n\n" + DELEGATION_WIRE
         history = (
-            [{"role": "user", "content": [{"type": "input_text", "text": body.history}]}]
-            if body.history
+            [{"role": "user", "content": [{"type": "input_text", "text": bounded_history}]}]
+            if bounded_history
             else []
         )
         response = provider.credentialed_provider_request(
