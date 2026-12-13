@@ -162,7 +162,9 @@ def test_record_from_cache_isolates_current_profile_home(tmp_path, monkeypatch):
     assert res["series"][0]["points"][0]["used_fraction"] == 0.58
 
 
-def test_dashboard_route_returns_profile_scoped_history_and_filters_provider(api, tmp_path, monkeypatch):
+def test_dashboard_route_returns_profile_scoped_history_and_filters_provider(
+    api, tmp_path, monkeypatch
+):
     _wire_profile_db(tmp_path, monkeypatch, api=api)
     now = datetime.now(UTC).timestamp()
 

@@ -35,12 +35,17 @@ MAX_POINTS_PER_SERIES = 400
 CREDITS_WINDOW_LABEL = "__credits__"
 
 _BALANCE_PATTERNS = (
-    re.compile(r"(?:credits?\s+balance|remaining\s+credits?|credits?\s+left)\s*:\s*\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)", re.I),
+    re.compile(
+        r"(?:credits?\s+balance|remaining\s+credits?|credits?\s+left)\s*:\s*\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)",
+        re.I,
+    ),
     re.compile(r"balance\s*:\s*\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)", re.I),
     re.compile(r"remaining\s*:\s*\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)", re.I),
 )
 _TODAY_PATTERNS = (
-    re.compile(r"(?:today|spend\s+today|used\s+today)\s*:\s*\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)", re.I),
+    re.compile(
+        r"(?:today|spend\s+today|used\s+today)\s*:\s*\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)", re.I
+    ),
     re.compile(r"\$\s*([0-9][0-9,]*(?:\.[0-9]+)?)\s+today\b", re.I),
 )
 
@@ -394,9 +399,7 @@ def record_from_cache(*_, now: float | None = None, **__) -> int:
         elif ident_rows:
             ident, snap = ident_rows[0]
             samples.extend(
-                samples_from_snapshot(
-                    snap, provider_override=provider, account_id=ident, now=now
-                )
+                samples_from_snapshot(snap, provider_override=provider, account_id=ident, now=now)
             )
 
     try:
@@ -563,7 +566,9 @@ def stop_all_pollers() -> None:
         event.set()
 
 
-def _downsample(points: list[dict[str, Any]], max_points: int = MAX_POINTS_PER_SERIES) -> list[dict[str, Any]]:
+def _downsample(
+    points: list[dict[str, Any]], max_points: int = MAX_POINTS_PER_SERIES
+) -> list[dict[str, Any]]:
     if len(points) <= max_points:
         return points
     keep: set[int] = {0, len(points) - 1}

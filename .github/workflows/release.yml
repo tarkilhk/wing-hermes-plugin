@@ -31,8 +31,8 @@ jobs:
           persist-credentials: false
       - run: python3 -m venv .venv
       - run: .venv/bin/python -m pip install -r requirements-dev.txt
-      - run: .venv/bin/python -m ruff check dashboard tests scripts __init__.py drafts.py interactive_answers.py wing_sessions.py
-      - run: .venv/bin/python -m ruff format --check dashboard tests scripts __init__.py drafts.py interactive_answers.py wing_sessions.py
+      - run: .venv/bin/python -m ruff check dashboard tests scripts __init__.py drafts.py interactive_answers.py quota_history.py wing_sessions.py
+      - run: .venv/bin/python -m ruff format --check dashboard tests scripts __init__.py drafts.py interactive_answers.py quota_history.py wing_sessions.py
       - run: .venv/bin/python -m pytest
         env:
           HERMES_SOURCE_ROOT: ${{ github.workspace }}/.hermes-source
