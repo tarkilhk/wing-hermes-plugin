@@ -2,31 +2,51 @@
 
 This document describes the features of the [Wing plugin](../README.md).
 
-## Interactive answer contract
+## Interactive UI and forms contract (A2UI v1.0)
 
 The model discovers `wing:interactive-answer` in the skill index when the
 `wing_present_ui` tool is available. A fact, explanation, recommendation or
-request for prose calls for a text answer. A decision with concrete options
-can use a form. A short instruction in new Wing sessions tells Hermes to
-offer a saved form when the user wants to choose, and to use its built-in
-`clarify` tool when missing information blocks work already under way.
-The agent chooses the questions, options and groupings. Wing
-supplies each picker's value binding and the action that submits all answers.
+request for prose calls for a text answer. A form, structured input, choice
+decision, or rich interactive card uses `wing_present_ui`. Wing sessions inject
+surface guidance (up to 1,800 characters in the system prompt, plus a
+lightweight `pre_llm_call` turn reminder when a Wing turn resumes a session
+created elsewhere or explicitly asks for Wing/A2UI interactive UI) telling
+Hermes that the client is Wing rather than Hermes Desktop, never to emit
+Desktop `::preview` widgets, and to use `clarify` for a single missing
+prerequisite mid-task.
 
-For each call the plugin validates a bounded tree of Column, Text and
-ChoicePicker components and stores an immutable A2UI 1.0 document in the
-owning Hermes profile. A native `wing-interactive-answer` card carries its ID.
-The profile-scoped dashboard routes under
-`/api/plugins/wing/answers/v1/{session_id}/{surface_id}` read the document
-with GET, record a versioned A2UI event with POST to `/action`, and acknowledge
-the resulting Hermes chat admission with POST to `/receipt`. The event contains
-the selected option IDs. Hermes receives a follow-up in the originating chat
-using the human-readable labels from the stored document. A retry reuses the
-same submission ID. The plugin rejects choice IDs outside the original options
-and a conflicting second submission.
+The plugin negotiates the catalog version from `ctx.turn_client()`:
+
+- **Wing 1.6.0+ (`https://tarkilhk.github.io/Wing/catalogs/answers/v2`):**
+  validates a bounded tree of up to 128 components (48,000 JSON characters)
+  using all 18 A2UI v1.0 BasicCatalog components (`TextField`, `ChoicePicker`,
+  `CheckBox`, `Slider`, `DateTimeInput`, `Button`, `Column`, `Row`, `List`,
+  `Card`, `Tabs`, `Modal`, `Divider`, `Text`, `Icon`, `Image`, `AudioPlayer`,
+  `Video`), rooted at `Column`, `Row`, `List`, `Card`, or `Tabs`. Media URLs
+  and `openUrl` actions are restricted to `http://` and `https://`. Input
+  components bind to `{"@path": "/answers/<id>"}`, lift any prefilled literal
+  `value` into `dataModel.answers`, and strip plugin-only `required` flags into
+  validation metadata. Optional `data` objects can be merged alongside
+  `answers` in `dataModel`.
+- **Wing 1.5.x (`https://tarkilhk.github.io/Wing/catalogs/answers/v1`):**
+  retains the backward-compatible v1 catalog (up to 48 components, 24,000 JSON
+  characters, root `Column`, `Text`, and `ChoicePicker`).
+
+Each call stores an immutable A2UI 1.0 document in the owning Hermes profile. A
+native `wing-interactive-answer` card carries its ID. The profile-scoped
+dashboard routes under
+`/api/plugins/wing/answers/v1/{session_id}/{surface_id}` read the document with
+GET, record a versioned A2UI event with POST to `/action`, and acknowledge the
+resulting Hermes chat admission with POST to `/receipt`. Submissions accept
+`action.name == "submit"` (from `"root"` or a declared submit `Button`) as well
+as custom declared `Button` events, validate every submitted field against its
+stored type, bounds, and `required` flag, and format human-readable lines for
+the follow-up message in the originating chat. A retry reuses the same
+submission ID. The plugin rejects invalid field values, undeclared actions, and
+conflicting second submissions.
 
 The skill generator and contract tests use Google's Python Agent SDK. The
-installed plugin uses the Python standard library for its answer schema and
+installed plugin uses the Python standard library for its A2UI schema and
 storage. Rendering uses the corresponding Wing Android release.
 
 ## Email draft card contract
@@ -111,6 +131,18 @@ Successful negotiation returns `ok`, `contractVersion: 3`, `answer` (SDP),
 Errors preserve authorization/rate-limit status without exposing provider bodies.
 A status success does not prove sign-in or account voice access. No provider
 request is retried automatically. Use a matching Wing app build for this contract.
+
+## Wing-created session index
+
+The plugin registers `on_session_open` and `on_session_delete` hooks to maintain
+a profile-local SQLite index (`plugin-data/wing/sessions.db`) of Hermes session
+IDs whose frozen session creator (`session_client()`) has `name == "wing"`.
+Sessions created by other clients (such as Desktop or CLI) are not added even
+when opened later from Wing, and deleted sessions are removed automatically.
+
+The authenticated, profile-scoped dashboard route
+`GET /api/plugins/wing/sessions/v1?profile=work` returns
+`{"session_ids": [...]}` sorted lexicographically.
 
 ## Data and trust
 

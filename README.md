@@ -5,16 +5,22 @@ through your Hermes backend.
 
 ## Features
 
-- **Interactive answers.** Wing 1.5 can show native single- and multiple-choice
-  forms when a decision belongs to you. Enable the profile’s `wing_answers`
-  toolset and grant `conversation.cards` in Hermes. Submitting a form sends
-  your selections back to the same conversation.
+- **Interactive A2UI forms and cards.** Wing 1.6 and later can render all 18
+  A2UI v1.0 BasicCatalog components—forms with text, number, choice, checkbox,
+  slider, and date/time inputs, plus buttons, layouts, and media cards. Wing 1.5
+  remains supported for single- and multiple-choice forms. Enable the profile’s
+  `wing_answers` toolset and grant `conversation.cards` in Hermes. Submitting a
+  form or tapping a declared action button sends your response back to the same
+  conversation.
 - **GPT Live voice:** talk using your ChatGPT subscription, with
   context from the selected Hermes profile. Hermes handles credentials and tools;
   Wing handles audio on your phone.
 - **Email draft cards:** ask Hermes to draft an email, then open the card in your
   chosen email app with recipients, subject and body filled in. Edit and send
   there. Email drafts need no OpenAI account or mail account access.
+- **Wing session index:** tracks Hermes sessions created from Wing via
+  `on_session_open` / `on_session_delete` hooks and exposes the profile-scoped
+  list at `GET /api/plugins/wing/sessions/v1`.
 
 ![Email draft card in Wing using fictional example.com addresses](docs/email-draft-preview.png)
 
@@ -67,12 +73,18 @@ See the [plugin reference](docs/PLUGIN_REFERENCE.md) for data handling, API deta
 and limitations, or [development and publication](docs/DEVELOPMENT.md) for tests,
 release automation and catalog submission.
 
-## Interactive answers
+## Interactive UI and forms (A2UI v1.0)
 
-Wing 1.5 and later can show an interactive answer from an enabled `wing_answers`
-toolset in a private chat. Grant the plugin the Hermes `conversation.cards`
-capability. The submitting model can load `wing:interactive-answer` and present
-choices when the user needs to make a decision. The form appears after the turn.
-Sending choices records a version 1.0 A2UI action in this profile and sends its
-readable values back to the same chat. The originating chat owns the stored
-surface and reply. Rendering a saved form never submits it.
+Wing 1.6 and later can render full A2UI v1.0 BasicCatalog surfaces (all 18
+components: `TextField`, `ChoicePicker`, `CheckBox`, `Slider`, `DateTimeInput`,
+`Button`, `Column`, `Row`, `List`, `Card`, `Tabs`, `Modal`, `Divider`, `Text`,
+`Icon`, `Image`, `AudioPlayer`, and `Video`) from an enabled `wing_answers`
+toolset in a private chat. Wing 1.5.x remains supported with the v1 choice
+catalog (`Column`, `Text`, and `ChoicePicker`). Grant the plugin the Hermes
+`conversation.cards` capability. The submitting model can load
+`wing:interactive-answer` and present forms, choices, or rich cards instead of
+Desktop `::preview` widgets. The surface appears after the turn. Submitting
+inputs or triggering a declared action button records a version 1.0 A2UI action
+in this profile and sends readable values back to the same chat. The originating
+chat owns the stored surface and reply. Rendering a saved surface never submits
+it.

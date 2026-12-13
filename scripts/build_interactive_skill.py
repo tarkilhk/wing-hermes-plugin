@@ -12,51 +12,120 @@ from a2ui.skill import SkillGenerator
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from interactive_answers import CATALOG_ID, COMPONENTS, SKILL, WHEN  # noqa: E402
+from interactive_answers import (  # noqa: E402
+    CHECK_FUNCTIONS,
+    SKILL,
+    V2_CATALOG_ID,
+    V2_COMPONENTS,
+    WHEN,
+)
 
-GUIDE = """# Interactive answers in Wing
+GUIDE = """# Interactive UI and forms in Wing (A2UI v1.0)
 
-Offer a form when the next decision belongs to the person and choosing between
-concrete alternatives or adjusting related preferences would save them typing.
-For factual questions, explanations, a request for your own recommendation, or
-an explicit request for prose, answer directly. For a simple conversational
-clarification, use the existing clarification flow.
+Use `wing_present_ui` when the user is chatting from the **Wing Android app** and
+wants a native interactive form, structured inputs, concrete choices, or a rich
+A2UI card. Never emit Desktop `::preview{file="..."}` HTML widgets or
+`window.hermes.send(...)` for Wing; use `wing_present_ui` for interactive UI and
+`MEDIA:/absolute/path` for standalone files.
 
-For example, “Which migration plan is cheapest?” deserves a direct answer.
-“Help me choose a rollout and rollback plan” can use two related pickers.
-Keep option IDs and values grounded in the conversation or a tool result.
-Call wing_present_ui once with a short summary and an array of component objects.
-Wing binds each picker to its answers and supplies the submit action. For example:
+For factual questions, explanations, requests for your own recommendation, or an
+explicit request for text only, answer directly in chat. For a single missing
+prerequisite mid-task, use `clarify`.
+
+## How `wing_present_ui` works
+
+Call `wing_present_ui` once with a short `summary`, a `components` array rooted
+at `"id": "root"`, and optional `data` merged into `dataModel`.
+
+- **Wing 1.6.0+ (v2 catalog):** supports all 18 A2UI v1.0 BasicCatalog
+  components:
+  - **Inputs:** `TextField` (`shortText`, `longText`, `number`, `obscured`),
+    `ChoicePicker` (`mutuallyExclusive` / `multipleSelection`, `checkbox` / `chips`,
+    `filterable`), `CheckBox`, `Slider`, `DateTimeInput`
+  - **Action:** `Button` (`event` or `openUrl` with `http://`/`https://`)
+  - **Layout:** `Column`, `Row`, `List`, `Card`, `Tabs`, `Modal`, `Divider`
+  - **Display & media:** `Text` (`h1`-`h5`, `body`, `caption`), `Icon`,
+    `Image`, `AudioPlayer`, `Video` (all media URLs must be `http://` or `https://`)
+- **Wing 1.5.x (v1 catalog):** supports ONLY `Column` (as `root`), `Text`, and
+  `ChoicePicker` (no free-text or number fields).
+- **Bindings & submission:** Wing automatically binds every input component's
+  `value` to `{"@path": "/answers/<id>"}`, moves any prefilled literal `value`
+  into `dataModel.answers`, strips optional `required` flags into server-side
+  validation metadata, and supplies a submit action (or dispatches any declared
+  `Button` event).
+
+## Example 1: Numeric measurement form (`TextField` + `DateTimeInput` + `CheckBox`)
 
 ```json
-{"summary":"Choose a rollout and monitoring signals","components":[
-  {"id":"root","component":"Column","children":["rollout","signals"]},
-  {"id":"rollout","component":"ChoicePicker","label":"Rollout","options":[{"value":"canary","label":"Canary"},{"value":"phased","label":"Phased"}]},
-  {"id":"signals","component":"ChoicePicker","label":"Monitoring signals","variant":"multipleSelection","options":[{"value":"errors","label":"Error rate"},{"value":"latency","label":"Latency"}]}
+{"summary":"Log your latest body measurements","components":[
+  {"id":"root","component":"Column","children":["title","row1","waist","measuredOn","fasted","notes"]},
+  {"id":"title","component":"Text","variant":"h3","text":"Enter any measurements you took today"},
+  {"id":"row1","component":"Row","children":["weight","bodyFat"]},
+  {"id":"weight","component":"TextField","label":"Weight (kg)","placeholder":"e.g. 70.5","variant":"number","required":true,"weight":1},
+  {"id":"bodyFat","component":"TextField","label":"Body fat (%)","placeholder":"e.g. 16.2","variant":"number","weight":1},
+  {"id":"waist","component":"TextField","label":"Waist (cm)","placeholder":"Optional","variant":"number"},
+  {"id":"measuredOn","component":"DateTimeInput","label":"Date","enableDate":true,"value":"2026-12-12"},
+  {"id":"fasted","component":"CheckBox","label":"Measured fasted","value":false},
+  {"id":"notes","component":"TextField","label":"Notes","variant":"longText","placeholder":"Sleep, training, or anything notable"}
 ]}
 ```
 
-Use additional Column groups when they clarify the decision. Correct a field
-error using the tool's explanation. A queued or duplicate delivery receipt
-means the card will appear after this turn. Keep the final chat reply brief.
-A missing renderer or refused delivery calls for answering the underlying task
-in chat. After an A2UI action arrives, use the selected values to continue
-the user's original request. A choice does not authorize unrelated actions.
+## Example 2: Concrete choices (`ChoicePicker` + `Slider`)
+
+```json
+{"summary":"Choose a rollout plan and alert threshold","components":[
+  {"id":"root","component":"Column","children":["rollout","signals","threshold"]},
+  {"id":"rollout","component":"ChoicePicker","label":"Rollout strategy","displayStyle":"chips","options":[{"value":"canary","label":"Canary"},{"value":"phased","label":"Phased"}]},
+  {"id":"signals","component":"ChoicePicker","label":"Monitoring signals","variant":"multipleSelection","options":[{"value":"errors","label":"Error rate"},{"value":"latency","label":"Latency"},{"value":"saturation","label":"Saturation"}]},
+  {"id":"threshold","component":"Slider","label":"Error budget (%)","min":1,"max":10,"steps":9,"value":2}
+]}
+```
+
+## Example 3: Rich card with a custom `Button` action
+
+```json
+{"summary":"Confirm hotel booking details","components":[
+  {"id":"root","component":"Card","child":"body"},
+  {"id":"body","component":"Column","children":["header","details","divider","actions"]},
+  {"id":"header","component":"Row","align":"center","children":["icon","heading"]},
+  {"id":"icon","component":"Icon","name":"event"},
+  {"id":"heading","component":"Text","variant":"h3","text":"Kyoto Ryokan · Dec 18–20"},
+  {"id":"details","component":"Text","variant":"body","text":"2 nights, breakfast included, free cancellation until Dec 15."},
+  {"id":"divider","component":"Divider"},
+  {"id":"actions","component":"Row","justify":"end","children":["confirmBtn","linkBtn"]},
+  {"id":"confirmBtn","component":"Button","variant":"primary","child":"confirmLbl","action":{"event":{"name":"confirm_booking","userMessage":"Confirmed Kyoto Ryokan booking"}}},
+  {"id":"confirmLbl","component":"Text","text":"Confirm"},
+  {"id":"linkBtn","component":"Button","variant":"borderless","child":"linkLbl","action":{"functionCall":{"@call":"openUrl","args":{"url":"https://example.com/booking"}}}},
+  {"id":"linkLbl","component":"Text","text":"View policy"}
+]}
+```
+
+## Delivery & follow-up
+
+Correct any validation error using the tool's message. A queued or duplicate
+delivery receipt means the card will appear after this turn; keep your final chat
+reply brief. If the tool reports no Wing renderer or refused delivery, fulfill
+the request directly in chat. When the user's A2UI action arrives in a follow-up
+turn, use the submitted values to finish their original request without taking
+unrelated actions.
 """
 
 
 def generate():
     catalog = BasicCatalog(ProtocolVersion.V1_0).to_json()
+    allowed_functions = set(CHECK_FUNCTIONS) | {"openUrl"}
     catalog.update(
         {
-            "$id": CATALOG_ID,
-            "catalogId": CATALOG_ID,
-            "title": "Wing answers",
-            "description": "Private chat decisions",
+            "$id": V2_CATALOG_ID,
+            "catalogId": V2_CATALOG_ID,
+            "title": "Wing interactive UI",
+            "description": "Private chat forms, inputs, choices, and rich A2UI cards",
             "instructions": "",
             "$defs": {},
-            "components": COMPONENTS,
-            "functions": {},
+            "components": V2_COMPONENTS,
+            "functions": {
+                k: v for k, v in catalog.get("functions", {}).items() if k in allowed_functions
+            },
         }
     )
     fmt = A2uiRequestProcessor(

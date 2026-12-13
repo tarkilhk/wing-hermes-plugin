@@ -73,6 +73,19 @@ def confirm_answer(session_id: str, surface_id: str, receipt: AnswerReceipt):
         raise HTTPException(409, str(exc)) from None
 
 
+_sessions_spec = importlib.util.spec_from_file_location(
+    "wing_sessions_api",
+    Path(__file__).resolve().parent.parent / "wing_sessions.py",
+)
+_sessions = importlib.util.module_from_spec(_sessions_spec)
+_sessions_spec.loader.exec_module(_sessions)
+
+
+@router.get("/sessions/v1")
+def wing_sessions():
+    return {"session_ids": _sessions.list_session_ids()}
+
+
 MODEL = "gpt-live-1-codex"
 ENDPOINT = (
     "https://chatgpt.com/backend-api/codex/realtime/calls?intent=quicksilver&architecture=avas"

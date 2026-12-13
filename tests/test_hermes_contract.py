@@ -34,6 +34,7 @@ def installed_plugin(tmp_path, monkeypatch):
     shutil.copy(ROOT / "plugin.yaml", installed / "plugin.yaml")
     shutil.copy(ROOT / "drafts.py", installed / "drafts.py")
     shutil.copy(ROOT / "interactive_answers.py", installed / "interactive_answers.py")
+    shutil.copy(ROOT / "wing_sessions.py", installed / "wing_sessions.py")
     monkeypatch.setattr(provider, "_plugin_roots", lambda: {installed.parent})
     oauth = ModuleType("hermes_cli.plugin_oauth")
     oauth._plugin_oauth_spec = lambda *_: None
