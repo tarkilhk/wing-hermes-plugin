@@ -14,8 +14,10 @@ import logging
 import math
 import os
 import re
+import sys
 import threading
 import time
+import types
 from collections.abc import Iterable
 from contextlib import closing
 from datetime import datetime
@@ -29,8 +31,9 @@ RETENTION_DAYS = 30
 DEFAULT_POLL_INTERVAL_S = 1800  # 30 minutes
 MIN_POLL_INTERVAL_S = 300  # 5 minutes floor when enabled
 MIN_SAMPLE_INTERVAL_S = 300  # dedupe flat readings within 5 minutes
-MIN_FRACTION_DELTA = 0.01  # record immediately if used% moved by >= 1%
+MIN_FRACTION_DELTA = 0.001  # record immediately if used% moved by >= 0.1%
 MIN_CREDIT_DELTA_USD = 0.01  # record immediately if balance moved by >= $0.01
+INITIAL_POLL_DELAY_S = 5  # quick first poll without blocking request startup
 MAX_POINTS_PER_SERIES = 400
 CREDITS_WINDOW_LABEL = "__credits__"
 
@@ -64,8 +67,20 @@ class QuotaSample(NamedTuple):
     plan: str
 
 
-_poller_lock = threading.Lock()
-_pollers: dict[str, tuple[threading.Thread, threading.Event]] = {}
+def _shared_poller_state() -> types.ModuleType:
+    # `__init__.py` and `dashboard/plugin_api.py` load this module under distinct
+    # names; share one poller lock/registry across the Hermes process.
+    holder = sys.modules.get("_wing_quota_history_state_v1")
+    if holder is None:
+        holder = types.ModuleType("_wing_quota_history_state_v1")
+        vars(holder).update(lock=threading.Lock(), pollers={})
+        holder = sys.modules.setdefault(holder.__name__, holder)
+    return holder
+
+
+_state = vars(_shared_poller_state())
+_poller_lock: threading.Lock = _state["lock"]
+_pollers: dict[str, tuple[threading.Thread, threading.Event]] = _state["pollers"]
 
 
 def configured_poll_interval_seconds() -> int:
@@ -127,6 +142,14 @@ def _canonical_provider(value: Any) -> str:
         return "nous"
     if raw in {"openrouter", "open-router"}:
         return "openrouter"
+    if raw in {
+        "google-ai-ultra",
+        "google_ai_ultra",
+        "google-account",
+        "solstice",
+        "solstice-oauth",
+    }:
+        return "google-ai-ultra"
     return raw
 
 
@@ -410,61 +433,99 @@ def record_from_cache(*_, now: float | None = None, **__) -> int:
 
 
 def _discover_poll_targets() -> list[dict[str, Any]]:
-    """Return read-only fetch targets for signed-in providers in this profile."""
+    """Return read-only fetch targets for signed-in providers in this profile,
+    including on-demand plugin providers such as ``google-ai-ultra``."""
     targets: list[dict[str, Any]] = []
-    try:
-        from agent.account_usage_cache import _identity_id_for, has_account_usage
-        from hermes_cli.auth import read_credential_pool
-        from hermes_cli.model_picker_usage import _signed_in_for_usage
-        from hermes_cli.models import _provider_has_credentials
-        from providers import list_providers
-    except Exception:
-        return targets
+    seen_single: set[str] = set()
+    pooled_slugs: set[str] = set()
 
     try:
+        from hermes_cli.auth import read_credential_pool
+
         pools = read_credential_pool() or {}
     except Exception:
         pools = {}
 
-    seen_single: set[str] = set()
-    for profile in list_providers():
-        slug = _canonical_provider(getattr(profile, "name", ""))
-        raw_slug = str(getattr(profile, "name", "") or "").strip().lower()
-        if not raw_slug or not has_account_usage(raw_slug):
-            continue
-        pool_entries = list(pools.get(raw_slug) or ())
-        if len(pool_entries) >= 2:
-            for entry in pool_entries:
-                api_key = str(getattr(entry, "runtime_api_key", "") or "").strip()
-                if not api_key:
-                    continue
-                ident = _identity_id_for(raw_slug, entry)
-                label = str(getattr(entry, "label", "") or getattr(entry, "id", "") or "").strip()
-                targets.append(
-                    {
-                        "provider": raw_slug,
-                        "canonical": slug,
-                        "identity_id": ident,
-                        "account_label": label,
-                        "base_url": getattr(entry, "base_url", None),
-                        "api_key": api_key,
-                        "pooled": True,
-                    }
-                )
-        elif raw_slug not in seen_single:
-            if _signed_in_for_usage(profile, raw_slug, _provider_has_credentials):
-                seen_single.add(raw_slug)
-                targets.append(
-                    {
-                        "provider": raw_slug,
-                        "canonical": slug,
-                        "identity_id": "",
-                        "account_label": "",
-                        "base_url": None,
-                        "api_key": None,
-                        "pooled": False,
-                    }
-                )
+    try:
+        from agent.account_usage_cache import _identity_id_for
+    except Exception:
+        _identity_id_for = None
+
+    try:
+        from agent.account_usage_cache import has_account_usage
+        from hermes_cli.model_picker_usage import _signed_in_for_usage
+        from hermes_cli.models import _provider_has_credentials
+        from providers import list_providers
+
+        for profile in list_providers():
+            raw_slug = str(getattr(profile, "name", "") or "").strip().lower()
+            slug = _canonical_provider(raw_slug)
+            if not raw_slug or not has_account_usage(raw_slug):
+                continue
+            pool_entries = list(pools.get(raw_slug) or ())
+            if len(pool_entries) >= 2 and _identity_id_for is not None:
+                pooled_slugs.add(raw_slug)
+                for entry in pool_entries:
+                    api_key = str(getattr(entry, "runtime_api_key", "") or "").strip()
+                    if not api_key:
+                        continue
+                    ident = _identity_id_for(raw_slug, entry)
+                    label = str(
+                        getattr(entry, "label", "") or getattr(entry, "id", "") or ""
+                    ).strip()
+                    targets.append(
+                        {
+                            "provider": raw_slug,
+                            "canonical": slug,
+                            "identity_id": ident,
+                            "account_label": label,
+                            "base_url": getattr(entry, "base_url", None),
+                            "api_key": api_key,
+                            "pooled": True,
+                        }
+                    )
+            elif raw_slug not in seen_single:
+                if _signed_in_for_usage(profile, raw_slug, _provider_has_credentials):
+                    seen_single.add(raw_slug)
+                    targets.append(
+                        {
+                            "provider": raw_slug,
+                            "canonical": slug,
+                            "identity_id": "",
+                            "account_label": "",
+                            "base_url": None,
+                            "api_key": None,
+                            "pooled": False,
+                        }
+                    )
+    except Exception:
+        logger.debug("wing quota_history provider discovery failed", exc_info=True)
+
+    # Also consult Hermes's authoritative on-demand provider list so plugin
+    # providers with `fetch_mode: on_demand` (such as `google-ai-ultra`) are
+    # polled even when another discovery helper above is unavailable.
+    try:
+        from hermes_cli.model_picker_usage import on_demand_usage_providers
+
+        for raw_slug in on_demand_usage_providers():
+            norm_slug = str(raw_slug or "").strip().lower()
+            if not norm_slug or norm_slug in seen_single or norm_slug in pooled_slugs:
+                continue
+            seen_single.add(norm_slug)
+            targets.append(
+                {
+                    "provider": norm_slug,
+                    "canonical": _canonical_provider(norm_slug),
+                    "identity_id": "",
+                    "account_label": "",
+                    "base_url": None,
+                    "api_key": None,
+                    "pooled": False,
+                }
+            )
+    except Exception:
+        logger.debug("wing quota_history on-demand discovery failed", exc_info=True)
+
     return targets
 
 
@@ -505,13 +566,15 @@ def poll_profile_once(*, now: float | None = None) -> int:
                 )
             )
 
+    inserted = 0
     if collected:
         try:
-            return record_samples(collected, now=now)
+            inserted = record_samples(collected, now=now)
         except Exception:
             logger.debug("wing quota_history poll record failed", exc_info=True)
-            return 0
-    return 0
+    # Also sweep any snapshots already populated in account_usage_cache.
+    inserted += record_from_cache(now=now)
+    return inserted
 
 
 def ensure_poller_started(interval_seconds: int | None = None) -> bool:
@@ -536,7 +599,7 @@ def ensure_poller_started(interval_seconds: int | None = None) -> bool:
 
         def _loop() -> None:
             # First tick waits a brief moment so startup/request latency stays zero.
-            if stop_event.wait(min(30, interval)):
+            if stop_event.wait(min(INITIAL_POLL_DELAY_S, interval)):
                 return
             while not stop_event.is_set():
                 try:

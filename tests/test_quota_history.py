@@ -33,8 +33,8 @@ def test_records_dedupes_captures_resets_and_prunes_rolling_window(tmp_path, mon
 
     old_ts = (base - timedelta(days=35)).timestamp()
     t0 = base.timestamp()
-    t1 = (base + timedelta(seconds=60)).timestamp()  # within 5m & flat -> deduped
-    t2 = (base + timedelta(seconds=90)).timestamp()  # within 5m but +2% jump -> kept
+    t1 = (base + timedelta(seconds=60)).timestamp()  # within 5m & flat (<0.1%) -> deduped
+    t2 = (base + timedelta(seconds=90)).timestamp()  # within 5m & +0.2% jump -> kept
     t3 = (base + timedelta(seconds=120)).timestamp()  # reset boundary -> kept
     t4 = (base + timedelta(minutes=10)).timestamp()  # after 5m -> kept
 
@@ -55,8 +55,8 @@ def test_records_dedupes_captures_resets_and_prunes_rolling_window(tmp_path, mon
 
     assert qh.record_samples([mk(old_ts, 0.20, reset_1)], now=old_ts) == 1
     assert qh.record_samples([mk(t0, 0.40, reset_1)], now=t0) == 1
-    assert qh.record_samples([mk(t1, 0.402, reset_1)], now=t1) == 0
-    assert qh.record_samples([mk(t2, 0.42, reset_1)], now=t2) == 1
+    assert qh.record_samples([mk(t1, 0.4004, reset_1)], now=t1) == 0
+    assert qh.record_samples([mk(t2, 0.402, reset_1)], now=t2) == 1
     assert qh.record_samples([mk(t3, 0.01, reset_2)], now=t3) == 1
     assert qh.record_samples([mk(t4, 0.01, reset_2)], now=t4) == 1
 
@@ -69,7 +69,7 @@ def test_records_dedupes_captures_resets_and_prunes_rolling_window(tmp_path, mon
     assert series["window_label"] == "Weekly"
     assert series["plan"] == "Plus"
     # Old 35-day sample was pruned; flat t1 was deduped; 4 points remain.
-    assert [round(p["used_fraction"], 2) for p in series["points"]] == [0.40, 0.42, 0.01, 0.01]
+    assert [round(p["used_fraction"], 3) for p in series["points"]] == [0.40, 0.402, 0.01, 0.01]
     assert series["points"][2]["resets_at_ms"] == reset_2
 
 
@@ -227,3 +227,65 @@ def test_configured_poll_interval_defaults_clamps_and_allows_disable(monkeypatch
 
     monkeypatch.setenv("WING_QUOTA_POLL_INTERVAL_S", "3600")
     assert qh.configured_poll_interval_seconds() == 3600
+
+
+def test_poll_profile_once_collects_on_demand_google_ai_ultra(tmp_path, monkeypatch):
+    _wire_profile_db(tmp_path, monkeypatch)
+    now = datetime(2026, 12, 15, 0, 50, tzinfo=UTC)
+    reset = now + timedelta(days=17, hours=15)
+
+    hermes_cli = ModuleType("hermes_cli")
+    picker_usage = ModuleType("hermes_cli.model_picker_usage")
+    picker_usage.on_demand_usage_providers = lambda: {"google-ai-ultra": "Google AI Ultra plan"}
+    hermes_cli.model_picker_usage = picker_usage
+    monkeypatch.setitem(sys.modules, "hermes_cli", hermes_cli)
+    monkeypatch.setitem(sys.modules, "hermes_cli.model_picker_usage", picker_usage)
+
+    # Simulate partial imports (e.g. providers/auth absent) so on_demand_usage_providers
+    # still discovers google-ai-ultra on its own.
+    monkeypatch.setitem(sys.modules, "providers", None)
+
+    agent = ModuleType("agent")
+    account_usage = ModuleType("agent.account_usage")
+    fetched = []
+
+    def fake_fetch(provider, **kwargs):
+        fetched.append((provider, kwargs))
+        return SimpleNamespace(
+            provider="google-ai-ultra",
+            available=True,
+            plan=None,
+            fetched_at=now,
+            identity=None,
+            unavailable_reason=None,
+            windows=[
+                SimpleNamespace(
+                    label="Monthly allowance",
+                    used_percent=45.0,
+                    reset_at=reset,
+                    scope="account",
+                )
+            ],
+            details=[],
+        )
+
+    account_usage.fetch_account_usage = fake_fetch
+    agent.account_usage = account_usage
+    monkeypatch.setitem(sys.modules, "agent", agent)
+    monkeypatch.setitem(sys.modules, "agent.account_usage", account_usage)
+
+    inserted = qh.poll_profile_once(now=now.timestamp())
+    assert inserted == 1
+    assert fetched == [("google-ai-ultra", {"read_only": True})]
+
+    history = qh.query_history(days=7, provider="google-account", now=now.timestamp() + 10)
+    assert len(history["series"]) == 1
+    series = history["series"][0]
+    assert series["provider"] == "google-ai-ultra"
+    assert series["window_label"] == "Monthly allowance"
+    assert series["points"][0]["used_fraction"] == 0.45
+
+
+def test_shared_poller_registry_matches_across_module_reloads(api):
+    assert api._quota_history._pollers is qh._pollers
+    assert api._quota_history._poller_lock is qh._poller_lock
