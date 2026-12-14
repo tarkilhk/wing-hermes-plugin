@@ -42,7 +42,7 @@ def register(ctx):
     ):
         ctx.register_tool(
             name=schema["name"],
-            toolset="wing_answers" if schema is SCHEMA else "wing_email",
+            toolset="wing_a2ui" if schema is SCHEMA else "wing_email",
             schema=schema,
             handler=handler,
             description=schema["description"],

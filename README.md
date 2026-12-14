@@ -9,7 +9,7 @@ through your Hermes backend.
   A2UI v1.0 BasicCatalog components—forms with text, number, choice, checkbox,
   slider, and date/time inputs, plus buttons, layouts, and media cards. Wing 1.5
   remains supported for single- and multiple-choice forms. Enable the profile’s
-  `wing_answers` toolset and grant `conversation.cards` in Hermes. Submitting a
+  `wing_a2ui` toolset and grant `conversation.cards` in Hermes. Submitting a
   form or tapping a declared action button sends your response back to the same
   conversation.
 - **GPT Live voice:** talk using your ChatGPT subscription, with
@@ -83,7 +83,7 @@ release automation and catalog submission.
 Wing 1.6 and later can render full A2UI v1.0 BasicCatalog surfaces (all 18
 components: `TextField`, `ChoicePicker`, `CheckBox`, `Slider`, `DateTimeInput`,
 `Button`, `Column`, `Row`, `List`, `Card`, `Tabs`, `Modal`, `Divider`, `Text`,
-`Icon`, `Image`, `AudioPlayer`, and `Video`) from an enabled `wing_answers`
+`Icon`, `Image`, `AudioPlayer`, and `Video`) from an enabled `wing_a2ui`
 toolset in a private chat. Wing 1.5.x remains supported with the v1 choice
 catalog (`Column`, `Text`, and `ChoicePicker`). Grant the plugin the Hermes
 `conversation.cards` capability. The submitting model can load
