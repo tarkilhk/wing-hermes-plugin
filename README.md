@@ -1,4 +1,4 @@
-# Wing plugin for Hermes
+# Wing Companion plugin for Hermes
 
 Add extra features to the [Wing Android app](https://github.com/tarkilhk/Wing)
 through your Hermes backend.

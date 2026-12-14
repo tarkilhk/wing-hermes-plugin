@@ -1,6 +1,6 @@
 name: wing
-version: "0.6.1"
-description: "Extra features for the Wing Android app: A2UI interactive forms and cards, GPT Live voice, email draft cards, and provider quota history."
+version: "0.6.2"
+description: "Wing Companion for the Wing Android app: A2UI interactive forms and cards, GPT Live voice, email draft cards, and provider quota history."
 license: MIT
 requires_hermes: ">=0.23.6"
 requires_auth:
