@@ -132,8 +132,7 @@ plugin. The README, NOTICE and LICENSE retain both projects' MIT attribution.
 
 Validation: the release workflow runs plugin tests against the inspected Hermes
 revision and the official Hermes plugin-validate action against upstream main.
-The validator's undocumented-import warnings in existing voice context helpers
-are disclosed above and in the README; no core overrides are installed.
+No core overrides are installed.
 
 [Release and artifacts](https://github.com/{PLUGIN_REPO}/releases/tag/v{entry["version"]})
 

@@ -25,7 +25,7 @@ def test_release_is_deterministic_and_loads_without_desktop_dependencies(tmp_pat
     manifest = yaml.safe_load((installed / "plugin.yaml").read_text())
     dashboard = json.loads((installed / "dashboard/manifest.json").read_text())
     assert manifest["name"] == dashboard["name"] == "wing"
-    assert manifest["requires_auth"] == ["openai-codex"]
+    assert "requires_auth" not in manifest
     api = load_api(installed)
     assert {route.path for route in api.router.routes} == {
         "/answers/v1/{session_id}/{surface_id}",
@@ -33,7 +33,5 @@ def test_release_is_deterministic_and_loads_without_desktop_dependencies(tmp_pat
         "/answers/v1/{session_id}/{surface_id}/receipt",
         "/quota-history/v1",
         "/sessions/v1",
-        "/voice/v3/status",
-        "/voice/v3/session",
         "/drafts/v1/{draft_id}/versions/{version}",
     }

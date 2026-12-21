@@ -19,7 +19,6 @@ FILES = (
     "skills/interactive-answer/SKILL.md",
     "dashboard/manifest.json",
     "dashboard/plugin_api.py",
-    "dashboard/context_worker.py",
     "README.md",
     "docs/PLUGIN_REFERENCE.md",
     "docs/DEVELOPMENT.md",

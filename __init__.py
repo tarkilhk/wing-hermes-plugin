@@ -1,4 +1,4 @@
-"""Wing email draft tools, A2UI interactive UI, and dashboard voice transport."""
+"""Wing Companion plugin: A2UI interactive UI, email draft tools, session index, and quota history."""
 
 from functools import partial
 

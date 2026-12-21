@@ -17,31 +17,10 @@ python3 -m venv .venv
 The package command creates a deterministic `dist/wing-<version>.zip` containing only
 the installable plugin, documentation and license notices, plus a SHA-256 file.
 CI runs the same checks and builds the archive. The package is not a PyPI wheel.
-CI also checks the real Hermes plugin loader, manifest reader, signed-request
-helper and voice-instruction builder at commit
+CI also checks the real Hermes plugin loader and profile storage contract at commit
 `a4658c5285d668723c8bb39c496a420f779ab61a`. To run that check locally, set
-`HERMES_SOURCE_ROOT` to a checkout of that commit before running pytest. Credentials,
-profile configuration and the network are fixtures; the check neither signs in
-nor contacts a provider. Without that variable, the native-contract tests skip.
-
-## Live voice acceptance
-
-For an explicitly authorized live acceptance run, install `aiortc` in your test
-environment and set `WING_LIVE_CONTEXT_TEST` to a private JSON file. Its fields are
-`base_url`, `login_file`, `profile`, `audio_file`, `expected_identity`,
-`expected_terms`, `calls` (1–5), and optional `cwd`. The login file contains the dashboard's supported `provider`, `username`
-and `password`. The audio file is an 8 kHz mono 16-bit WAV asking about facts
-already in the selected profile, without naming the assistant or prompting it
-to consult its context. `expected_identity` is the profile’s voice name and
-`expected_terms` lists user facts. Keep these
-files outside Git. Run `pytest tests/test_live_context.py`.
-
-Each configured call starts a fresh subscription session. Acceptance requires
-self-identification in the first spoken reply, recall of the expected user
-facts, and audio exchange. The question must not supply the expected name. Use
-three calls when checking identity changes; one successful answer can hide
-intermittent identity failures. A successful SDP negotiation alone does not pass. It neither
-submits Hermes work nor writes chat history, and it closes the call afterward.
+`HERMES_SOURCE_ROOT` to a checkout of that commit before running pytest. Without
+that variable, the native-contract tests skip.
 
 ## Publication and updates
 
@@ -90,9 +69,3 @@ Actions secrets UI or
 `gh secret set CATALOG_TOKEN --repo tarkilhk/wing-hermes-plugin`; never commit it.
 Without it, release publication still works and CI reports the missing catalog
 credential. After adding it, re-run the workflow to submit the published version.
-
-Catalog validation currently warns about the existing voice integration's imports
-of Hermes prompt-inspection, runtime-cwd, personality and voice helpers, including
-`hermes_cli.prompt_size._build_inspection_agent`. They can change upstream. The
-plugin calls them in a short-lived inspector or profile-bound request; it does
-not replace core functions. These warnings are disclosed for catalog review.

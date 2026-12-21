@@ -43,7 +43,7 @@ def publish(github, sha, root=ROOT, upload=None):
                 "target_commitish": sha,
                 "name": f"Wing plugin {entry['version']}",
                 "draft": True,
-                "body": "Structured email drafts and profile-context voice for Wing Android.\n\n"
+                "body": "A2UI interactive forms and cards, email draft cards, session index and provider quota history for Wing Android.\n\n"
                 "Install directly with `hermes plugins install https://github.com/tarkilhk/wing-hermes-plugin`.\n\n"
                 "See README for capabilities, requirements and credits. Catalog listing is reviewed separately.\n\n"
                 f"Source: `{sha}`. The ZIP checksum and exact catalog entry are attached.",
