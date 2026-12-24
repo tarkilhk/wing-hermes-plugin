@@ -1,43 +1,38 @@
-# Wing Companion plugin for Hermes
+# Wing Companion for Hermes
 
-Add extra features to the [Wing Android app](https://github.com/tarkilhk/Wing)
-through your Hermes backend.
+Install Wing Companion on your Hermes server to add three features to
+[Wing 2.0 for Android](https://github.com/tarkilhk/Wing). You can chat and
+make GPT Live calls without the plugin.
 
-## Features
-
-- **Interactive A2UI forms and cards.** Wing 1.6 and later can render all 18
-  A2UI v1.0 BasicCatalog components—forms with text, number, choice, checkbox,
-  slider, and date/time inputs, plus buttons, layouts, and media cards. Wing 1.5
-  remains supported for single- and multiple-choice forms. Enable the profile’s
-  `wing_a2ui` toolset and grant `conversation.cards` in Hermes. Submitting a
-  form or tapping a declared action button sends your response back to the same
-  conversation.
-- **Email draft cards:** ask Hermes to draft an email, then open the card in your
-  chosen email app with recipients, subject and body filled in. Edit and send
-  there. Email drafts need no OpenAI account or mail account access.
-- **Wing session index:** tracks Hermes sessions created from Wing via
-  `on_session_open` / `on_session_delete` hooks and exposes the profile-scoped
-  list at `GET /api/plugins/wing/sessions/v1`.
-- **Provider quota history:** records rolling provider quota and credit
-  snapshots per profile in `plugin-data/wing/quota_history.db` (passively on
-  `post_llm_call` / `on_session_end` plus a configurable 30-minute read-only
-  background poll via `WING_QUOTA_POLL_INTERVAL_S`) and serves 7–30 day series
-  at `GET /api/plugins/wing/quota-history/v1`.
+- **Interactive cards (A2UI).** Pick travel dates and a budget, compare hotels,
+  or edit a dinner invitation. Submit your answers in the same private chat.
+  [See all three examples](https://tarkilhk.github.io/Wing/#a2ui-examples).
+- **Email drafts.** Ask Hermes to draft a reply. Review the recipients, subject
+  and message in Wing, then open your Android mail app to edit and send.
+  Hermes needs no access to your mailbox.
+- **Seven days of quota history.** Open Account usage in Wing to see how your
+  remaining quota and credits changed for supported providers. The plugin
+  collects samples separately for each profile.
 
 ![Email draft card in Wing using fictional example.com addresses](docs/email-draft-preview.png)
 
 ## Install
 
-Use current upstream Hermes (at least 0.23.6) with its dashboard/gateway available
-to Wing, plus a matching Wing app build.
+Use current upstream Hermes (at least 0.23.6) with the gateway Webapp reachable
+from Wing. Enable Companion in each profile that needs it.
+
+**From Wing**, open **Hermes administration → Agent plugins**, find **Wing
+Companion**, and select the profiles to update.
+[Follow the installation guide](https://github.com/tarkilhk/Wing/blob/main/docs/WING_PLUGIN.md).
+
+**From the server**, run these commands for the default profile.
 
 ```sh
 hermes plugins install https://github.com/tarkilhk/wing-hermes-plugin
 hermes plugins enable wing
 ```
 
-Install and enable the plugin in each Hermes profile where you want these
-features. For a named profile, use the profile selector, for example:
+For a named profile such as `work`, include the profile selector.
 
 ```sh
 hermes --profile work plugins install https://github.com/tarkilhk/wing-hermes-plugin
@@ -46,34 +41,33 @@ hermes --profile work plugins enable wing
 
 Restart the serving Hermes process if its plugin-loading workflow requires it.
 
-For email cards, grant Wing the `conversation.cards` capability when Hermes
-prompts for consent, enable the `wing_email` toolset, and ask Hermes to draft an
-email in a private chat. The standard in-process gateway posts the card after
-the turn. Drafts stay in the selected profile, and earlier cards retain their
-original text after revisions. The plugin never sends email.
+## Try a card
+
+Grant Companion the `conversation.cards` capability in Hermes. In a private
+chat, try one of these prompts after enabling the corresponding toolset.
+
+| Toolset | Prompt |
+| --- | --- |
+| `wing_a2ui` | “Make an interactive form for a weekend trip. Ask for my dates, budget and preferred activities.” |
+| `wing_email` | “Draft an email to the hotel asking for a quiet room and a late check-in.” |
+
+The card appears when Hermes finishes its reply. Submitting a form sends
+readable answers back to that chat. Reopening a saved card never submits it.
+Revising a draft keeps earlier versions intact. Only your mail app sends email.
+
+## How it works
+
+Wing 2.0 renders all 18 A2UI v1.0 BasicCatalog components. Hermes can load
+`wing:interactive-answer` to build forms, comparisons and media cards.
+
+Companion also indexes sessions created in Wing so the app can identify
+them. The [plugin reference](docs/PLUGIN_REFERENCE.md) covers the session
+index, quota sampling and storage, card formats, API routes and limits.
+See [development and publication](docs/DEVELOPMENT.md) for tests, release
+automation and catalog submission.
 
 ## Credits
 
-Email draft cards adapt the structured draft/version design from
-[arsiktech/hermes-draft-cards](https://github.com/arsiktech/hermes-draft-cards)
-(MIT; attribution is preserved in [NOTICE](NOTICE.md) and [LICENSE](LICENSE)).
-
-See the [plugin reference](docs/PLUGIN_REFERENCE.md) for data handling, API details
-and limitations, or [development and publication](docs/DEVELOPMENT.md) for tests,
-release automation and catalog submission.
-
-## Interactive UI and forms (A2UI v1.0)
-
-Wing 1.6 and later can render full A2UI v1.0 BasicCatalog surfaces (all 18
-components: `TextField`, `ChoicePicker`, `CheckBox`, `Slider`, `DateTimeInput`,
-`Button`, `Column`, `Row`, `List`, `Card`, `Tabs`, `Modal`, `Divider`, `Text`,
-`Icon`, `Image`, `AudioPlayer`, and `Video`) from an enabled `wing_a2ui`
-toolset in a private chat. Wing 1.5.x remains supported with the v1 choice
-catalog (`Column`, `Text`, and `ChoicePicker`). Grant the plugin the Hermes
-`conversation.cards` capability. The submitting model can load
-`wing:interactive-answer` and present forms, choices, or rich cards instead of
-Desktop `::preview` widgets. The surface appears after the turn. Submitting
-inputs or triggering a declared action button records a version 1.0 A2UI action
-in this profile and sends readable values back to the same chat. The originating
-chat owns the stored surface and reply. Rendering a saved surface never submits
-it.
+Email draft cards adapt the structured draft and version history from
+[arsiktech/hermes-draft-cards](https://github.com/arsiktech/hermes-draft-cards).
+See [NOTICE](NOTICE.md) and the [MIT license](LICENSE) for attribution.
