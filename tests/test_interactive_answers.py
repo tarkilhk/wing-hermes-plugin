@@ -615,11 +615,39 @@ def test_component_count_limits_v1_vs_v2():
 
 
 @pytest.mark.parametrize(
-    "client", [None, {"name": "desktop", "version": "3.0.0"}, {"name": "wing", "version": "1.4.2"}]
+    ("client", "session_id"),
+    [
+        (None, "origin"),
+        ({"name": "desktop", "version": "3.0.0"}, "origin"),
+        ({"name": "wing", "version": "1.4.2"}, "origin"),
+        ({"name": "wing", "version": "1.5.0-unknown"}, "origin"),
+        ({"name": "wing", "version": "1.6.0"}, None),
+        ({"name": "wing", "version": "1.6.0"}, ""),
+    ],
 )
-def test_only_capable_submitting_client(client):
-    ctx = SimpleNamespace(turn_client=lambda: client)
-    assert "error" in json.loads(answers.present({}, ctx=ctx, session_id="origin"))
+def test_only_capable_submitting_client(api, tmp_path, monkeypatch, client, session_id):
+    _wire_db(api, tmp_path, monkeypatch)
+    valid_args = {"summary": "Pick a scope", "components": EXAMPLE}
+    cards = []
+    ctx = SimpleNamespace(
+        turn_client=lambda: client,
+        post_card=lambda card, **kw: cards.append(card) or {"ok": True},
+    )
+    result = json.loads(answers.present(valid_args, ctx=ctx, session_id=session_id))
+    assert result == {"error": "This turn has no Wing renderer. Answer the user in chat."}
+    assert cards == []
+
+
+@pytest.mark.parametrize("version", ["1.5.0", "1.6.0"])
+def test_capable_client_succeeds_with_valid_payload(api, tmp_path, monkeypatch, version):
+    _wire_db(api, tmp_path, monkeypatch)
+    valid_args = {"summary": "Pick a scope", "components": EXAMPLE}
+    cards = []
+    ctx = _ctx(version, cards)
+    result = json.loads(answers.present(valid_args, ctx=ctx, session_id="origin"))
+    assert "error" not in result
+    assert result["surface_id"].startswith("ui_")
+    assert len(cards) == 1
 
 
 def test_rejects_unsupported_components():

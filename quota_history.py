@@ -387,7 +387,8 @@ def record_from_cache(*_, now: float | None = None, **__) -> int:
 
     samples: list[QuotaSample] = []
     # Deduplicate when Hermes stores the same snapshot under both legacy (identity_id='')
-    # and identity slots: prefer the named identity slot when present.
+    # and identity slots: record all named slots for multi-account providers, otherwise
+    # prefer the legacy slot when present.
     by_provider_legacy: dict[str, Any] = {}
     by_provider_ident: dict[str, list[tuple[str, Any]]] = {}
     for key, snap in entries:
@@ -629,21 +630,41 @@ def stop_all_pollers() -> None:
         event.set()
 
 
+def _evenly_spaced(indices: list[int], count: int) -> list[int]:
+    """Select `count` evenly spaced items from `indices` (`0 < count < len(indices)`)."""
+    total = len(indices)
+    return [indices[((2 * j + 1) * total) // (2 * count)] for j in range(count)]
+
+
 def _downsample(
     points: list[dict[str, Any]], max_points: int = MAX_POINTS_PER_SERIES
 ) -> list[dict[str, Any]]:
-    if len(points) <= max_points:
+    if max_points <= 0:
+        return []
+    n = len(points)
+    if n <= max_points:
         return points
-    keep: set[int] = {0, len(points) - 1}
-    for i in range(1, len(points)):
-        prev, curr = points[i - 1], points[i]
-        if prev.get("resets_at_ms") != curr.get("resets_at_ms"):
+    if max_points == 1:
+        return [points[-1]]
+
+    keep: set[int] = {0, n - 1}
+    for i in range(1, n):
+        if points[i - 1].get("resets_at_ms") != points[i].get("resets_at_ms"):
             keep.add(i - 1)
             keep.add(i)
-    remaining_budget = max(2, max_points - len(keep))
-    step = max(1, len(points) // remaining_budget)
-    for i in range(0, len(points), step):
-        keep.add(i)
+
+    if len(keep) > max_points:
+        interior = sorted(keep - {0, n - 1})
+        slots = max_points - 2
+        selected = {0, n - 1}
+        if slots > 0:
+            selected.update(_evenly_spaced(interior, slots))
+        keep = selected
+    elif len(keep) < max_points:
+        remaining_budget = max_points - len(keep)
+        candidates = [i for i in range(1, n - 1) if i not in keep]
+        keep.update(_evenly_spaced(candidates, remaining_budget))
+
     return [points[i] for i in sorted(keep)]
 
 

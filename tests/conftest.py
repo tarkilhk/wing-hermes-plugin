@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 from fastapi import Depends, FastAPI, HTTPException
-from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
 PROFILE = contextvars.ContextVar("test_profile", default="default")
@@ -43,9 +42,3 @@ def api():
     module = load_api()
     yield module
     sys.modules.pop(module.__name__, None)
-
-
-@pytest.fixture
-def client(api):
-    with TestClient(make_app(api)) as client:
-        yield client

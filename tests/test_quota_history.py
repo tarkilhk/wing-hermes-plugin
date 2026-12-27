@@ -289,3 +289,84 @@ def test_poll_profile_once_collects_on_demand_google_ai_ultra(tmp_path, monkeypa
 def test_shared_poller_registry_matches_across_module_reloads(api):
     assert api._quota_history._pollers is qh._pollers
     assert api._quota_history._poller_lock is qh._poller_lock
+
+
+def test_downsample_enforces_max_points_across_all_sizes_and_resets():
+    def make_points(count, *, reset_at=()):
+        reset_set = set(reset_at)
+        reset_val = 1_000_000
+        pts = []
+        for i in range(count):
+            if i in reset_set:
+                reset_val += 100_000
+            pts.append(
+                {"ts_ms": i * 1000, "used_fraction": i / max(1, count), "resets_at_ms": reset_val}
+            )
+        return pts
+
+    # Inputs at or below max_points are returned unchanged.
+    small = make_points(400)
+    assert qh._downsample(small, 400) == small
+
+    # Inputs between max_points + 1 and 2 * max_points, as well as larger series,
+    # must strictly obey max_points while keeping endpoints in chronological order.
+    for size in (401, 500, 700, 795, 796, 1000, 1440):
+        pts = make_points(size)
+        reduced = qh._downsample(pts, 400)
+        assert len(reduced) == 400
+        assert reduced[0] == pts[0]
+        assert reduced[-1] == pts[-1]
+        timestamps = [p["ts_ms"] for p in reduced]
+        assert timestamps == sorted(set(timestamps))
+
+    # Reset transition pairs (i - 1, i) are preserved when they fit within max_points.
+    pts_with_resets = make_points(1000, reset_at=(123, 456, 789))
+    reduced_resets = qh._downsample(pts_with_resets, 400)
+    assert len(reduced_resets) == 400
+    kept_ts = {p["ts_ms"] for p in reduced_resets}
+    for boundary in (123, 456, 789):
+        assert pts_with_resets[boundary - 1]["ts_ms"] in kept_ts
+        assert pts_with_resets[boundary]["ts_ms"] in kept_ts
+
+    # Even when reset transitions alone exceed max_points, the cap is still enforced.
+    noisy = make_points(600, reset_at=range(1, 600))
+    reduced_noisy = qh._downsample(noisy, 400)
+    assert len(reduced_noisy) == 400
+    assert reduced_noisy[0] == noisy[0]
+    assert reduced_noisy[-1] == noisy[-1]
+    assert [p["ts_ms"] for p in reduced_noisy] == sorted({p["ts_ms"] for p in reduced_noisy})
+
+    # Boundary values for max_points.
+    sample_10 = make_points(10, reset_at=(3, 7))
+    assert qh._downsample(sample_10, 0) == []
+    assert qh._downsample(sample_10, 1) == [sample_10[-1]]
+    assert qh._downsample(sample_10, 2) == [sample_10[0], sample_10[-1]]
+
+
+def test_query_history_bounds_returned_points_to_max_points_per_series(tmp_path, monkeypatch):
+    _wire_profile_db(tmp_path, monkeypatch)
+    base = datetime(2026, 12, 10, 0, 0, tzinfo=UTC).timestamp()
+    reset_ms = int((base + 86400 * 7) * 1000)
+    samples = [
+        qh.QuotaSample(
+            ts=base + i * 600,
+            provider="openai-codex",
+            account_id="",
+            account_label="",
+            window_label="Weekly",
+            scope="account",
+            used_fraction=(i % 100) / 100.0,
+            resets_at_ms=reset_ms,
+            credits_remaining_usd=None,
+            credits_today_usd=None,
+            plan="Plus",
+        )
+        for i in range(500)
+    ]
+    assert qh.record_samples(samples, now=base + 500 * 600) == 500
+    history = qh.query_history(days=7, now=base + 500 * 600 + 60)
+    assert len(history["series"]) == 1
+    points = history["series"][0]["points"]
+    assert len(points) == qh.MAX_POINTS_PER_SERIES
+    assert points[0]["ts_ms"] == int(round(samples[0].ts * 1000))
+    assert points[-1]["ts_ms"] == int(round(samples[-1].ts * 1000))
