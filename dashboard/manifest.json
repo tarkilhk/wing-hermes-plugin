@@ -1,7 +1,7 @@
 {
   "name": "wing",
   "label": "Wing Companion",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "tab": { "hidden": true },
   "entry": "index.js",
   "api": "plugin_api.py"

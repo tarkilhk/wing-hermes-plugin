@@ -681,3 +681,368 @@ def test_revoked_profile_cannot_read_historical_requests_and_oversized_avatar_re
     ops_reqs = client.get("/api/plugins/wing/a2a/v1/requests")
     assert ops_reqs.status_code == 200
     assert ops_reqs.json()["requests"] == []
+
+
+def _make_gateway_ctx(
+    *,
+    profile: str = "default",
+    process_role: str | None = "gateway",
+    platform: str | None = "local",
+    origin: dict | None = None,
+    session_key: str = "agent:main:local:dm:sess-gui-1",
+    session_source: str = "gui",
+    session_surface: str | None = "desktop",
+    stored_session: dict | None = None,
+    cron_execution=None,
+    fork_origin: str = "",
+    in_delegated_child: bool = False,
+    redact_text=None,
+):
+    identity_payload = {"key": session_key, "origin": origin, "platform": platform or ""}
+    sessions = SimpleNamespace(
+        identity=lambda: identity_payload,
+        get=lambda _sid: stored_session,
+    )
+    attrs = {
+        "profile_name": profile,
+        "process_role": process_role,
+        "current_cron_execution": lambda: cron_execution,
+        "fork_origin": lambda: fork_origin,
+        "in_delegated_child": lambda: in_delegated_child,
+        "session_source": lambda: session_source,
+        "sessions": sessions,
+    }
+    if session_surface is not None:
+        attrs["session_surface"] = lambda: session_surface
+    if redact_text is not None:
+        attrs["redact_text"] = redact_text
+    return SimpleNamespace(**attrs)
+
+
+def test_delegate_async_admits_verified_local_gui_and_existing_local_chats(hermes_env, monkeypatch):
+    calls: list[dict] = []
+
+    def fake_call_broker(_home, payload):
+        calls.append(payload)
+        if payload["action"] == "list_allowed":
+            return {"agents": ["pi-sre"], "receiver_ready": True}
+        return {"status": "accepted", "request_id": "req-1"}
+
+    monkeypatch.setattr(broker, "call_broker", fake_call_broker)
+    monkeypatch.setattr(
+        tool,
+        "_session_db_meta",
+        lambda _sid: {
+            "id": "sess-gui-1",
+            "source": "local",
+            "created_source": "desktop",
+            "chat_type": "dm",
+            "session_key": "agent:main:local:dm:sess-gui-1",
+            "origin_json": None,
+        },
+    )
+
+    # 1. Live Wing Android / Desktop direct chat: platform=local, launch_source=gui
+    gui_ctx = _make_gateway_ctx(profile="ops-bot")
+    listed = json.loads(tool.delegate_async({}, ctx=gui_ctx, session_id="sess-gui-1"))
+    assert listed == {"agents": ["pi-sre"], "receiver_ready": True}
+    dispatched = json.loads(
+        tool.delegate_async(
+            {"agent": "pi-sre", "task": "Check error logs"},
+            ctx=gui_ctx,
+            session_id="sess-gui-1",
+        )
+    )
+    assert dispatched["status"] == "accepted"
+    assert calls[0] == {"action": "list_allowed", "origin_profile": "ops-bot"}
+    assert calls[1] == {
+        "action": "dispatch",
+        "origin_profile": "ops-bot",
+        "session_id": "sess-gui-1",
+        "agent": "pi-sre",
+        "task": "Check error logs",
+        "follow_up_to": "",
+        "retry_id": "",
+    }
+
+    # 1b. Brand-new Wing Android / Desktop direct chat (turn 1 before peer refresh):
+    # stored source="gui", created_source="desktop", origin_json.platform="local"
+    calls.clear()
+    monkeypatch.setattr(
+        tool,
+        "_session_db_meta",
+        lambda _sid: {
+            "id": "sess-gui-turn1",
+            "source": "gui",
+            "created_source": "desktop",
+            "chat_type": "dm",
+            "session_key": "agent:main:local:dm:sess-gui-turn1",
+            "origin_json": json.dumps({"platform": "local", "chat_type": "dm"}),
+        },
+    )
+    turn1_ctx = _make_gateway_ctx(profile="default")
+    assert json.loads(tool.delegate_async({}, ctx=turn1_ctx, session_id="sess-gui-turn1")) == {
+        "agents": ["pi-sre"],
+        "receiver_ready": True,
+    }
+    assert (
+        json.loads(
+            tool.delegate_async(
+                {"agent": "pi-sre", "task": "First turn ping"},
+                ctx=turn1_ctx,
+                session_id="sess-gui-turn1",
+            )
+        )["status"]
+        == "accepted"
+    )
+    assert len(calls) == 2
+
+    # 2. Host-isolation fallback: SessionDB unavailable, ctx.sessions.get() corroborates local row
+    monkeypatch.setattr(tool, "_session_db_meta", lambda _sid: {})
+    host_iso_ctx = _make_gateway_ctx(
+        stored_session={"session_id": "sess-gui-2", "source": "local"},
+    )
+    assert json.loads(tool.delegate_async({}, ctx=host_iso_ctx, session_id="sess-gui-2"))[
+        "agents"
+    ] == ["pi-sre"]
+    assert (
+        json.loads(
+            tool.delegate_async(
+                {"agent": "pi-sre", "task": "Ping"},
+                ctx=host_iso_ctx,
+                session_id="sess-gui-2",
+            )
+        )["status"]
+        == "accepted"
+    )
+
+    # 3. Existing local, cli, and webapp chats keep working for both list and dispatch
+    for src in ("local", "cli", "webapp"):
+        calls.clear()
+        ctx = SimpleNamespace(
+            profile_name="default",
+            process_role="gateway",
+            current_cron_execution=lambda: None,
+            fork_origin=lambda: "",
+            in_delegated_child=lambda: False,
+            session_source=lambda s=src: s,
+        )
+        assert json.loads(tool.delegate_async({}, ctx=ctx, session_id=f"sess-{src}"))["agents"] == [
+            "pi-sre"
+        ]
+        assert (
+            json.loads(
+                tool.delegate_async(
+                    {"agent": "pi-sre", "task": "Check health"},
+                    ctx=ctx,
+                    session_id=f"sess-{src}",
+                )
+            )["status"]
+            == "accepted"
+        )
+        assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("case_name", "ctx_kwargs", "db_meta", "call_kwargs", "expected_substr"),
+    [
+        (
+            "bare_gui_label_alone",
+            {"platform": "", "session_surface": None},
+            {},
+            {},
+            "local conversation",
+        ),
+        (
+            "gui_platform_instead_of_local",
+            {"platform": "gui"},
+            {"source": "local", "created_source": "desktop", "chat_type": "dm"},
+            {},
+            "local conversation",
+        ),
+        (
+            "local_gui_without_stored_session_metadata",
+            {"platform": "local", "stored_session": None},
+            {},
+            {},
+            "local conversation",
+        ),
+        (
+            "stored_gui_without_surface_or_local_origin_corroboration",
+            {"platform": "local", "session_surface": None},
+            {"source": "gui"},
+            {},
+            "local conversation",
+        ),
+        (
+            "gui_conflicting_messaging_platform",
+            {"platform": "telegram", "origin": {"platform": "telegram", "chat_id": "123"}},
+            {"source": "local", "created_source": "desktop", "chat_type": "dm"},
+            {},
+            "local conversation",
+        ),
+        (
+            "gui_conflicting_stored_source_telegram",
+            {"platform": "local"},
+            {"source": "telegram", "created_source": "desktop", "chat_type": "dm"},
+            {},
+            "local conversation",
+        ),
+        (
+            "gui_conflicting_created_source_telegram",
+            {"platform": "local"},
+            {"source": "local", "created_source": "telegram", "chat_type": "dm"},
+            {},
+            "local conversation",
+        ),
+        (
+            "gui_conflicting_created_source_tool",
+            {"platform": "local"},
+            {"source": "local", "created_source": "tool", "chat_type": "dm"},
+            {},
+            "local conversation",
+        ),
+        (
+            "gui_conflicting_session_surface",
+            {"platform": "local", "session_surface": "telegram"},
+            {"source": "local", "created_source": "desktop", "chat_type": "dm"},
+            {},
+            "local conversation",
+        ),
+        (
+            "gui_conflicting_origin_json",
+            {"platform": "local"},
+            {
+                "source": "local",
+                "created_source": "desktop",
+                "chat_type": "dm",
+                "origin_json": json.dumps({"platform": "discord"}),
+            },
+            {},
+            "local conversation",
+        ),
+        (
+            "gui_non_gateway_process_role",
+            {"process_role": "cli", "platform": "local"},
+            {"source": "local", "created_source": "desktop", "chat_type": "dm"},
+            {},
+            "local conversation",
+        ),
+        (
+            "gui_cron_hook",
+            {"platform": "local", "cron_execution": object()},
+            {"source": "local", "created_source": "desktop", "chat_type": "dm"},
+            {},
+            "cron",
+        ),
+        (
+            "gui_cron_session_key",
+            {"platform": "local", "session_key": "cron:nightly"},
+            {"source": "local", "created_source": "desktop", "chat_type": "dm"},
+            {},
+            "cron",
+        ),
+        (
+            "gui_fork_hook",
+            {"platform": "local", "fork_origin": "side_question"},
+            {"source": "local", "created_source": "desktop", "chat_type": "dm"},
+            {},
+            "fork",
+        ),
+        (
+            "gui_delegated_child",
+            {"platform": "local", "in_delegated_child": True},
+            {"source": "local", "created_source": "desktop", "chat_type": "dm"},
+            {},
+            "delegated child",
+        ),
+        (
+            "gui_hosted_group_chat_type",
+            {"platform": "local"},
+            {"source": "local", "created_source": "desktop", "chat_type": "group"},
+            {},
+            "group",
+        ),
+        (
+            "gui_hosted_group_bot_room_source",
+            {"platform": "local"},
+            {"source": "bot_room", "created_source": "bot_room", "chat_type": "dm"},
+            {},
+            "group",
+        ),
+        (
+            "hosted_group_bot_room_launch_source",
+            {"platform": "local", "session_source": "bot_room", "session_surface": "bot_room"},
+            {"source": "bot_room", "created_source": "bot_room", "chat_type": "dm"},
+            {},
+            "group",
+        ),
+        (
+            "non_direct_a2a_launch_source",
+            {"platform": "local", "session_source": "a2a", "session_surface": "a2a"},
+            {"source": "local", "created_source": "a2a", "chat_type": "dm"},
+            {},
+            "local conversation",
+        ),
+        (
+            "non_direct_oneshot_launch_source",
+            {"platform": "local", "session_source": "oneshot", "session_surface": "cli"},
+            {"source": "oneshot", "created_source": "oneshot", "chat_type": "dm"},
+            {},
+            "local conversation",
+        ),
+    ],
+)
+def test_delegate_async_rejects_unverified_or_conflicting_gui_and_forbidden_contexts(
+    hermes_env, monkeypatch, case_name, ctx_kwargs, db_meta, call_kwargs, expected_substr
+):
+    monkeypatch.setattr(
+        broker,
+        "call_broker",
+        lambda *_a, **_k: pytest.fail(f"{case_name} must never contact broker"),
+    )
+    monkeypatch.setattr(tool, "_session_db_meta", lambda _sid: db_meta)
+    ctx = _make_gateway_ctx(**ctx_kwargs)
+
+    # Both list and dispatch must be rejected before broker I/O.
+    list_res = json.loads(tool.delegate_async({}, ctx=ctx, session_id="sess-neg", **call_kwargs))
+    assert expected_substr in list_res["error"].lower(), (case_name, list_res)
+
+    dispatch_res = json.loads(
+        tool.delegate_async(
+            {"agent": "pi-sre", "task": "Check logs"},
+            ctx=ctx,
+            session_id="sess-neg",
+            **call_kwargs,
+        )
+    )
+    assert expected_substr in dispatch_res["error"].lower(), (case_name, dispatch_res)
+
+
+def test_delegate_async_preserves_redaction_in_verified_gui_chat(hermes_env, monkeypatch):
+    monkeypatch.setattr(
+        broker,
+        "call_broker",
+        lambda *_a, **_k: pytest.fail("secret-bearing task must never contact broker"),
+    )
+    monkeypatch.setattr(
+        tool,
+        "_session_db_meta",
+        lambda _sid: {
+            "id": "sess-gui-redact",
+            "source": "local",
+            "created_source": "desktop",
+            "chat_type": "dm",
+        },
+    )
+    ctx = _make_gateway_ctx(
+        redact_text=lambda text, force=False: "[REDACTED]" if force else text,
+    )
+    res = json.loads(
+        tool.delegate_async(
+            {"agent": "pi-sre", "task": "Use token=super-secret-value"},
+            ctx=ctx,
+            session_id="sess-gui-redact",
+        )
+    )
+    assert "sensitive" in res["error"].lower()
