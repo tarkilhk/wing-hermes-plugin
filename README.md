@@ -78,6 +78,11 @@ Async remote agents are opt-in and hosted by a single supervised broker on the
    Hermes uses `delegate_async` (guided by `wing:async`) to send the task and
    returns immediately; signed replies arrive automatically in that same chat.
 
+<p align="center">
+  <img src="docs/remote-agents-preview.png" width="44%" alt="Bots Remote tab in Wing showing Receiver ready and configured external A2A agents">
+  <img src="docs/remote-report-preview.png" width="44%" alt="In-chat signed Remote Agent report bubble in Wing with Needs input, Copy, and Follow-up controls">
+</p>
+
 ## How it works
 
 Wing renders all 18 A2UI v1.0 BasicCatalog components. Hermes can load

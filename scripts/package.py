@@ -37,6 +37,8 @@ FILES = (
     "docs/PLUGIN_REFERENCE.md",
     "docs/DEVELOPMENT.md",
     "docs/email-draft-preview.png",
+    "docs/remote-agents-preview.png",
+    "docs/remote-report-preview.png",
     "LICENSE",
     "NOTICE.md",
 )
