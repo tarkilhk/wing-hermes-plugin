@@ -117,6 +117,57 @@ The authenticated, profile-scoped dashboard route
 `{"contractVersion": 1, "days": 7, "pollIntervalSeconds": 1800, "retentionDays": 30, "series": [...]}`.
 No credentials, headers, or prompts are stored.
 
+## Asynchronous A2A remote agents
+
+Wing Companion 0.7.0+ includes an opt-in **Remote agents** module (`wing_a2a`
+toolset, `delegate_async` tool, and `wing:async` skill) for delegating
+long-running work to trusted external A2A v1.0 push agents and receiving signed
+reports back in the originating chat.
+
+### Host broker and callback receiver
+
+- A single supervised broker starts automatically when Wing Companion runs on
+  the **`default`** profile with a **Callback base URL** configured.
+- The broker listens on a local HTTP callback receiver (default
+  `127.0.0.1:8644`, configurable via `HERMES_A2A_BIND` and `HERMES_A2A_PORT`)
+  accepting signed A2A push callbacks at `/a2a/notifications`, plus a `0600`
+  local Unix socket (`plugin-data/wing/a2a/broker.sock`) authenticated with
+  `SO_PEERCRED` for cross-profile dispatch from sibling profiles.
+- Signed callbacks are verified against the agent's stored shared secret and
+  delivered strictly back to the originating profile and session using
+  `hermes gateway attach --json`.
+
+### Tool contract and admission (`delegate_async`)
+
+- Calling `delegate_async` with no arguments lists the remote agents permitted
+  for the current profile.
+- Calling `delegate_async(agent, task)` dispatches work under the remote
+  agent's normal permissions and returns immediately once accepted. Use
+  `follow_up_to` for a follow-up on a delivered request ID in the same chat, or
+  `retry_id` (omitting `task`) to retry an uncertain send identically.
+- Admission allows verified direct local gateway chats (including Wing Android
+  and Hermes Desktop `gui` sessions) and rejects non-gateway contexts, cron
+  runs, forks, delegated children, kanban tasks, and hosted group rooms before
+  broker I/O. Outbound task text is screened for common secret/token patterns.
+
+### Dashboard API and Desktop UI
+
+All routes are authenticated by Hermes under `/api/plugins/wing/a2a/v1`:
+
+- `GET /a2a/v1/config` and `PUT /a2a/v1/config`: read or update host-level
+  Callback base URL, remote agent definitions (URL, appearance, per-profile
+  access lists), and write-only shared secret updates.
+- `POST /a2a/v1/agents/test`: fetch and validate a remote peer's A2A Agent Card
+  and push-notification support before saving.
+- `GET /a2a/v1/requests`: inspect active and recent asynchronous delegation
+  records across allowed profiles.
+- `GET`, `PUT`, and `DELETE /a2a/v1/agents/{agent}/avatar`: read, upload, or
+  remove cached agent avatars.
+
+Hermes Desktop loads `desktop/plugin.js` under **Settings → Plugins → Wing
+Companion** to manage the Callback base URL, remote agents, Agent Card tests,
+and per-profile access with parity alongside Wing Android's **Bots → Remote**.
+
 ## Data and trust
 
 Email draft fields are stored in the active profile’s `plugin-data/wing/email-drafts.db`.
@@ -125,5 +176,10 @@ The authenticated profile can read any draft ID in its store. Drafts are not tie
 to a mail account or restricted to one conversation. Provider quota snapshots
 (provider slug, window percent, reset timestamp, and credit balance) are stored
 in the active profile's `plugin-data/wing/quota_history.db` and pruned to 30 days.
-This plugin stores no audio, transcripts, or credentials. It must run inside the
+When async A2A remote agents are configured on the `default` profile, remote
+agent metadata, sanitized Agent Cards, resized avatars, and delegation ledger
+records are stored under `default`'s `plugin-data/wing/a2a/`, and per-agent
+shared secrets are written write-only into `default`'s `.env` (never returned
+by API reads or stored in `config.yaml`).
+This plugin stores no audio, transcripts, or provider credentials. It must run inside the
 authenticated Hermes host, not as a separately exposed unauthenticated FastAPI service.

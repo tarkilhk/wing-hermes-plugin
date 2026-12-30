@@ -33,6 +33,7 @@ FILES = (
     "dashboard/plugin_api.py",
     "desktop/plugin.js",
     "README.md",
+    "CHANGELOG.md",
     "docs/PLUGIN_REFERENCE.md",
     "docs/DEVELOPMENT.md",
     "docs/email-draft-preview.png",

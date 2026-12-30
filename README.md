@@ -1,8 +1,8 @@
 # Wing Companion for Hermes
 
-Install Wing Companion on your Hermes server to add three features to
-[Wing 2.0 for Android](https://github.com/tarkilhk/Wing). You can chat and
-make GPT Live calls without the plugin.
+Install Wing Companion on your Hermes server to add four features to
+[Wing for Android](https://github.com/tarkilhk/Wing) and Hermes Desktop. You
+can chat and make GPT Live calls without the plugin.
 
 - **Interactive cards (A2UI).** Pick travel dates and a budget, compare hotels,
   or edit a dinner invitation. Submit your answers in the same private chat.
@@ -13,13 +13,18 @@ make GPT Live calls without the plugin.
 - **Seven days of quota history.** Open Account usage in Wing to see how your
   remaining quota and credits changed for supported providers. The plugin
   collects samples separately for each profile.
+- **Async A2A remote agents.** Delegate long-running tasks from allowed
+  profiles to trusted external A2A v1.0 push agents and receive signed reports
+  back in the originating chat. Manage remote agents from **Bots → Remote** in
+  Wing or **Settings → Plugins → Wing Companion** in Hermes Desktop.
 
 ![Email draft card in Wing using fictional example.com addresses](docs/email-draft-preview.png)
 
 ## Install
 
-Use current upstream Hermes (at least 0.23.6) with the gateway Webapp reachable
-from Wing. Enable Companion in each profile that needs it.
+Use current upstream Hermes (at least 0.23.6; Hermes 1.1.2+ for async A2A
+remote agents and Desktop settings UI) with the gateway Webapp reachable from
+Wing. Enable Companion in each profile that needs it.
 
 **From Wing**, open **Hermes administration → Agent plugins**, find **Wing
 Companion**, and select the profiles to update.
@@ -55,16 +60,36 @@ The card appears when Hermes finishes its reply. Submitting a form sends
 readable answers back to that chat. Reopening a saved card never submits it.
 Revising a draft keeps earlier versions intact. Only your mail app sends email.
 
+## Delegate to a remote A2A agent
+
+Async remote agents are opt-in and hosted by a single supervised broker on the
+`default` profile:
+
+1. Configure the server's **Callback base URL** once on `default` (in Wing
+   under **Hermes administration → Agent plugins → Wing Companion**, or in
+   Hermes Desktop under **Settings → Plugins → Wing Companion**) and route
+   `/a2a/notifications` to the local callback listener (`127.0.0.1:8644` by
+   default, or `HERMES_A2A_BIND` / `HERMES_A2A_PORT`).
+2. Add trusted A2A v1.0 push agents from **Bots → Remote** in Wing (or the
+   Desktop plugin settings), test each agent's Agent Card, store its write-only
+   shared secret (kept in `default`'s `.env`), and choose which local profiles
+   may delegate to it.
+3. Enable the `wing_a2a` toolset in each allowed profile. In a direct chat,
+   Hermes uses `delegate_async` (guided by `wing:async`) to send the task and
+   returns immediately; signed replies arrive automatically in that same chat.
+
 ## How it works
 
-Wing 2.0 renders all 18 A2UI v1.0 BasicCatalog components. Hermes can load
-`wing:interactive-answer` to build forms, comparisons and media cards.
+Wing renders all 18 A2UI v1.0 BasicCatalog components. Hermes can load
+`wing:interactive-answer` to build forms, comparisons and media cards, and
+`wing:async` to coordinate asynchronous A2A delegations.
 
-Companion also indexes sessions created in Wing so the app can identify
-them. The [plugin reference](docs/PLUGIN_REFERENCE.md) covers the session
-index, quota sampling and storage, card formats, API routes and limits.
-See [development and publication](docs/DEVELOPMENT.md) for tests, release
-automation and catalog submission.
+Companion also indexes sessions created in Wing so the app can identify them.
+The [plugin reference](docs/PLUGIN_REFERENCE.md) covers A2UI cards, email
+drafts, the session index, quota sampling, async A2A remote agents, API routes,
+and storage limits. See [CHANGELOG.md](CHANGELOG.md) for release history and
+[development and publication](docs/DEVELOPMENT.md) for tests, release
+automation, and catalog submission.
 
 ## Credits
 

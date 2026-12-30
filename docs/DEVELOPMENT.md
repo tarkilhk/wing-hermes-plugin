@@ -9,8 +9,8 @@ Run the commands below from the plugin repository root.
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-dev.txt
 .venv/bin/python -m pytest
-.venv/bin/python -m ruff check dashboard tests scripts __init__.py drafts.py interactive_answers.py wing_sessions.py
-.venv/bin/python -m ruff format --check dashboard tests scripts __init__.py drafts.py interactive_answers.py wing_sessions.py
+.venv/bin/python -m ruff check a2a dashboard tests scripts __init__.py drafts.py interactive_answers.py quota_history.py wing_sessions.py
+.venv/bin/python -m ruff format --check a2a dashboard tests scripts __init__.py drafts.py interactive_answers.py quota_history.py wing_sessions.py
 .venv/bin/python scripts/package.py
 ```
 
