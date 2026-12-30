@@ -34,4 +34,8 @@ def test_release_is_deterministic_and_loads_without_desktop_dependencies(tmp_pat
         "/quota-history/v1",
         "/sessions/v1",
         "/drafts/v1/{draft_id}/versions/{version}",
+        "/a2a/v1/config",
+        "/a2a/v1/agents/test",
+        "/a2a/v1/requests",
+        "/a2a/v1/agents/{agent}/avatar",
     }

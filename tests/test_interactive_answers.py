@@ -784,8 +784,9 @@ def test_model_can_discover_guidance_and_hooks(monkeypatch):
     res_v1 = turn_hook(user_message="Help me pick dinner")
     assert isinstance(res_v1, dict) and "ONLY ChoicePicker, Text, and Column" in res_v1["context"]
 
-    [(name, skill_path, meta)] = skills
-    assert name == "interactive-answer"
+    by_name = {name: (skill_path, meta) for name, skill_path, meta in skills}
+    assert set(by_name) == {"interactive-answer", "async"}
+    skill_path, meta = by_name["interactive-answer"]
     assert meta["description"] == answers.WHEN
     assert meta["frontmatter"]["metadata"]["hermes"]["requires_tools"] == ["wing_present_ui"]
     assert answers.WHEN in skill_path.read_text()

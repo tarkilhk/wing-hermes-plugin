@@ -1,14 +1,15 @@
 name: wing
-version: "0.6.3"
-description: "Wing Companion for the Wing Android app: A2UI interactive forms and cards, email draft cards, Wing session index, and provider quota history."
+version: "0.7.0"
+description: "Wing Companion for the Wing Android app and Hermes Desktop: A2UI interactive forms and cards, email draft cards, Wing session index, provider quota history, and async A2A remote agents."
 license: MIT
-requires_hermes: ">=0.23.6"
+requires_hermes: ">=0.23.0"
 capabilities:
   - conversation.cards
 provides_tools:
   - wing_email_draft
   - wing_email_draft_read
   - wing_present_ui
+  - delegate_async
 provides_hooks:
   - on_session_delete
   - on_session_end

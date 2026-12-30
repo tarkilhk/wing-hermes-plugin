@@ -7,16 +7,20 @@ category: general
 docs_url: https://github.com/tarkilhk/wing-hermes-plugin#readme
 readme: true
 description: >-
-  Extra features for the Wing Android app: A2UI v1.0 interactive forms and cards,
-  email draft cards, Wing session index, and rolling 30-day provider quota history.
-  Interactive A2UI surfaces support all 18 v1.0 BasicCatalog components on Wing 1.6+
-  (and v1 choice forms on Wing 1.5). Email draft cards show recipients, cc/bcc, subject and
-  body, then open the user's chosen email app for final edits and sending. Drafts
-  need no OpenAI credentials or mail account access.
-  Draft cards adapt arsiktech's hermes-draft-cards design (MIT).
-  Disclosure: draft fields persist in the active profile's plugin-data/wing SQLite
-  database. Interactive forms, their A2UI responses, Wing session IDs, and rolling 30-day
-  provider quota snapshots also remain in profile-local plugin storage.
-  No telemetry, stored credentials or plugin self-updater.
+  Extra features for the Wing Android app and Hermes Desktop: A2UI v1.0 interactive forms and cards,
+  email draft cards, Wing session index, rolling 30-day provider quota history, and opt-in
+  asynchronous A2A remote agents. Interactive A2UI surfaces support all 18 v1.0 BasicCatalog
+  components on Wing 1.6+. Email draft cards show recipients, cc/bcc, subject and body, then open
+  the user's chosen email app for final edits and sending. Draft cards adapt arsiktech's
+  hermes-draft-cards design (MIT). Remote agents let allowed profiles delegate long-running tasks
+  to trusted A2A v1.0 push peers and receive signed replies in the original chat.
+  Disclosure: draft fields, interactive answers, Wing session IDs, and quota snapshots persist in
+  profile-local plugin-data/wing storage. When a Callback base URL is configured on the default
+  profile, a supervised host broker binds a local HTTP callback receiver (default 127.0.0.1:8644
+  or HERMES_A2A_BIND) and a 0600 local Unix socket under default's plugin-data/wing/a2a, stores
+  per-agent write-only shared secrets in default's .env, caches sanitized Agent Card metadata and
+  optional agent avatars in plugin-data/wing/a2a, and delivers signed callbacks back to the
+  originating profile session using hermes gateway attach --json. No telemetry or self-updater.
 known_issues:
-  - Requires a matching Wing Android client. Native interactive UI and email cards require the in-process Hermes gateway and the profile's conversation.cards grant.
+  - Requires a matching Wing Android client (or Hermes Desktop). Native interactive UI and email cards require the in-process Hermes gateway and the profile's conversation.cards grant.
+  - Async remote agent callbacks require configuring a Callback base URL on the default profile and keeping the gateway running until pending tasks finish.

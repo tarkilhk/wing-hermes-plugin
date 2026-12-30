@@ -103,11 +103,13 @@ def test_tool_registration_card_and_exact_read_without_voice_credentials(store, 
         "wing_email_draft",
         "wing_email_draft_read",
         "wing_present_ui",
+        "delegate_async",
     ]
     assert [call["toolset"] for call in calls] == [
         "wing_email",
         "wing_email",
         "wing_a2ui",
+        "wing_a2a",
     ]
     assert all("check_fn" not in call and "requires_env" not in call for call in calls)
     payload = fields("x" * 12000)

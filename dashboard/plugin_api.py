@@ -94,3 +94,12 @@ def wing_quota_history(
     _quota_history.ensure_poller_started()
     _quota_history.record_from_cache()
     return _quota_history.query_history(days=days, provider=provider)
+
+
+_a2a_api_spec = importlib.util.spec_from_file_location(
+    "wing_a2a_api",
+    Path(__file__).resolve().parent.parent / "a2a" / "api.py",
+)
+_a2a_api = importlib.util.module_from_spec(_a2a_api_spec)
+_a2a_api_spec.loader.exec_module(_a2a_api)
+router.routes.extend(_a2a_api.router.routes)

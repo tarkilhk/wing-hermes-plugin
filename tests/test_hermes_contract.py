@@ -21,6 +21,7 @@ def test_installed_plugin_loads_routes_through_native_loader(tmp_path, monkeypat
 
     installed = tmp_path / "plugins/wing"
     shutil.copytree(ROOT / "dashboard", installed / "dashboard")
+    shutil.copytree(ROOT / "a2a", installed / "a2a")
     shutil.copy(ROOT / "plugin.yaml", installed / "plugin.yaml")
     shutil.copy(ROOT / "drafts.py", installed / "drafts.py")
     shutil.copy(ROOT / "interactive_answers.py", installed / "interactive_answers.py")
@@ -36,6 +37,10 @@ def test_installed_plugin_loads_routes_through_native_loader(tmp_path, monkeypat
             "/quota-history/v1",
             "/sessions/v1",
             "/drafts/v1/{draft_id}/versions/{version}",
+            "/a2a/v1/config",
+            "/a2a/v1/agents/test",
+            "/a2a/v1/requests",
+            "/a2a/v1/agents/{agent}/avatar",
         }
     finally:
         sys.modules.pop(api.__name__, None)

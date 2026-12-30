@@ -68,6 +68,7 @@ def test_catalog_derives_version_capabilities_and_pins_screenshot(publication):
         "wing_email_draft",
         "wing_email_draft_read",
         "wing_present_ui",
+        "delegate_async",
     ]
     assert SHA in entry["screenshots"][0]
     assert yaml.safe_load(publication.catalog.entry_yaml(entry)) == entry

@@ -1,9 +1,20 @@
-"""Wing Companion plugin: A2UI interactive UI, email draft tools, session index, and quota history."""
+"""Wing Companion plugin: A2UI interactive UI, email draft tools, session index, quota history, and async A2A remote agents."""
 
+import logging
 from functools import partial
+
+log = logging.getLogger(__name__)
 
 
 def register(ctx):
+    from .a2a import (
+        DELEGATE_SCHEMA,
+        SKILL_DESCRIPTION,
+        SKILL_NAME,
+        SKILL_PATH,
+        delegate_async,
+        start_broker_if_default,
+    )
     from .drafts import CREATE_SCHEMA, READ_SCHEMA, create_draft, read_draft
     from .interactive_answers import (
         SCHEMA,
@@ -29,22 +40,33 @@ def register(ctx):
         ctx.register_hook("on_session_open", record_session_open)
         ctx.register_hook("on_session_delete", record_session_delete)
     ensure_poller_started()
+    try:
+        start_broker_if_default(ctx)
+    except Exception:
+        log.warning("Wing A2A host broker failed to start", exc_info=True)
     ctx.register_skill(
         "interactive-answer",
         SKILL,
         description=WHEN,
         frontmatter={"metadata": {"hermes": {"requires_tools": [SCHEMA["name"]]}}},
     )
-    for schema, handler in (
-        (CREATE_SCHEMA, partial(create_draft, post_card=ctx.post_card)),
-        (READ_SCHEMA, read_draft),
-        (SCHEMA, partial(present, ctx=ctx)),
+    ctx.register_skill(
+        SKILL_NAME,
+        SKILL_PATH,
+        description=SKILL_DESCRIPTION,
+        frontmatter={"metadata": {"hermes": {"requires_tools": [DELEGATE_SCHEMA["name"]]}}},
+    )
+    for schema, toolset, handler, emoji in (
+        (CREATE_SCHEMA, "wing_email", partial(create_draft, post_card=ctx.post_card), "✉️"),
+        (READ_SCHEMA, "wing_email", read_draft, "✉️"),
+        (SCHEMA, "wing_a2ui", partial(present, ctx=ctx), "☑️"),
+        (DELEGATE_SCHEMA, "wing_a2a", partial(delegate_async, ctx=ctx), "🌐"),
     ):
         ctx.register_tool(
             name=schema["name"],
-            toolset="wing_a2ui" if schema is SCHEMA else "wing_email",
+            toolset=toolset,
             schema=schema,
             handler=handler,
             description=schema["description"],
-            emoji="☑️" if schema is SCHEMA else "✉️",
+            emoji=emoji,
         )
