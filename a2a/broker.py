@@ -1132,8 +1132,12 @@ class HostBroker:
 
         if "discovery_error" in holder:
             if not retry_id:
-                self.ledger.sent(key, "rejected")
-                return {"error": holder["discovery_error"]}
+                self.ledger.sent(key, "rejected", error_summary=holder["discovery_error"])
+                return {
+                    "request_id": key,
+                    "status": "rejected",
+                    "error": holder["discovery_error"],
+                }
             final_status = self.ledger.sent(key, "uncertain")
             self.ledger.record_poll_tick(key, poll_error=holder["discovery_error"])
             return {
@@ -1172,19 +1176,21 @@ class HostBroker:
     ) -> dict[str, Any]:
         assert self.ledger is not None
         if outcome.kind == "rejected":
+            err = outcome.error or "Remote agent rejected the task."
             if background:
                 if self.ledger.record_failure(
                     key,
-                    outcome.error or "Remote agent rejected the task.",
+                    err,
                     source="background dispatch",
                 ):
                     self.wake(key)
                 return {"request_id": key, "status": "accepted"}
             if retry_id:
                 final_status = self.ledger.sent(key, "uncertain")
-                return {"request_id": key, "status": final_status}
-            self.ledger.sent(key, "rejected")
-            return {"error": outcome.error or "Remote agent rejected the task."}
+                self.ledger.record_poll_tick(key, poll_error=err)
+                return {"request_id": key, "status": final_status, "error_detail": err}
+            self.ledger.sent(key, "rejected", error_summary=err)
+            return {"request_id": key, "status": "rejected", "error": err}
 
         if outcome.kind == "terminal":
             self.ledger.sent(

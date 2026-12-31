@@ -590,10 +590,10 @@ def project_a2a_result(
         remote_task_id = str(
             diag.get("remote_task_id") or inner.get("id") or inner.get("taskId") or ""
         ).strip()
-        if state and (synthesized_summary or state != hermes_bridge.STATE_FAILED):
+        if state:
             _add_evidence(f"A2A state: {state}")
         source = str(diag.get("source") or "").strip()
-        if synthesized_summary and source:
+        if source:
             _add_evidence(f"Received via: {source}")
         if remote_task_id and remote_task_id != request_id:
             _add_evidence(f"Remote task ID: {remote_task_id}")
@@ -603,24 +603,23 @@ def project_a2a_result(
         last_poll_error = str(diag.get("last_poll_error") or "").strip()
         if last_poll_error and last_poll_error not in summary:
             _add_evidence(f"Last poll error: {hermes_bridge.redact_outbound(last_poll_error)}")
-        if synthesized_summary:
-            elapsed: float | None = None
-            raw_elapsed = diag.get("elapsed_seconds")
-            if isinstance(raw_elapsed, (int, float)) and raw_elapsed >= 0:
-                elapsed = float(raw_elapsed)
-            else:
-                created_at = diag.get("created_at")
-                status_ts = (
-                    _parse_iso_timestamp(status_obj.get("timestamp"))
-                    if isinstance(status_obj, dict)
-                    else None
-                )
-                if isinstance(created_at, (int, float)) and status_ts is not None:
-                    diff = status_ts - float(created_at)
-                    if 0 <= diff <= LIFETIME * 2:
-                        elapsed = diff
-            if elapsed is not None:
-                _add_evidence(f"Duration: {_format_elapsed(elapsed)}")
+        elapsed: float | None = None
+        raw_elapsed = diag.get("elapsed_seconds")
+        if isinstance(raw_elapsed, (int, float)) and raw_elapsed >= 0:
+            elapsed = float(raw_elapsed)
+        else:
+            created_at = diag.get("created_at")
+            status_ts = (
+                _parse_iso_timestamp(status_obj.get("timestamp"))
+                if isinstance(status_obj, dict)
+                else None
+            )
+            if isinstance(created_at, (int, float)) and status_ts is not None:
+                diff = status_ts - float(created_at)
+                if 0 <= diff <= LIFETIME * 2:
+                    elapsed = diff
+        if elapsed is not None:
+            _add_evidence(f"Duration: {_format_elapsed(elapsed)}")
 
     if secret_to_scrub and secret_to_scrub.strip():
         needle = secret_to_scrub.strip()
@@ -775,22 +774,44 @@ class Ledger:
             remote_context_id = ""
             parent_task_id = ""
             if retry_id or follow_up_to:
+                target_id = retry_id or follow_up_to
                 row = db.execute(
                     """SELECT * FROM requests
                        WHERE id=? AND origin_profile=? AND agent=? AND session=?""",
-                    (retry_id or follow_up_to, origin_profile, agent, session),
+                    (target_id, origin_profile, agent, session),
                 ).fetchone()
                 if retry_id:
-                    if (
-                        task
-                        or follow_up_to
-                        or not row
-                        or row["delivery_status"] != "uncertain"
-                        or row["expires"] <= now
-                        or not row["request"]
-                    ):
+                    if task or follow_up_to:
                         raise ValueError(
-                            "Retry an unexpired uncertain request from this chat without changing it."
+                            "Cannot retry: pass only retry_id without changing task or follow_up_to."
+                        )
+                    if not row:
+                        other = db.execute(
+                            "SELECT origin_profile, agent, session FROM requests WHERE id=?",
+                            (retry_id,),
+                        ).fetchone()
+                        if not other:
+                            raise ValueError(f"Cannot retry: request {retry_id} was not found.")
+                        if other["origin_profile"] == origin_profile and other["session"] == session:
+                            raise ValueError(
+                                f"Cannot retry: request {retry_id} belongs to agent "
+                                f"'{other['agent']}', not '{agent}'."
+                            )
+                        raise ValueError(
+                            f"Cannot retry: request {retry_id} belongs to a different chat."
+                        )
+                    if row["delivery_status"] != "uncertain":
+                        raise ValueError(
+                            f"Cannot retry request {retry_id}: status is '{row['delivery_status']}' "
+                            "(only 'uncertain' requests can be retried)."
+                        )
+                    if row["expires"] <= now:
+                        raise ValueError(
+                            f"Cannot retry request {retry_id}: it has expired (start a new request instead)."
+                        )
+                    if not row["request"]:
+                        raise ValueError(
+                            f"Cannot retry request {retry_id}: original task payload is unavailable."
                         )
                     return (
                         retry_id,
@@ -799,8 +820,35 @@ class Ledger:
                         row["push_token"] or "",
                         row["request"],
                     )
-                if not row or row["delivery_status"] != "delivered":
-                    raise ValueError("Follow up on a delivered request from this chat.")
+                if not row:
+                    other = db.execute(
+                        "SELECT origin_profile, agent, session FROM requests WHERE id=?",
+                        (follow_up_to,),
+                    ).fetchone()
+                    if not other:
+                        raise ValueError(
+                            f"Cannot follow up: request {follow_up_to} was not found "
+                            "(start a new request instead)."
+                        )
+                    if other["origin_profile"] == origin_profile and other["session"] == session:
+                        raise ValueError(
+                            f"Cannot follow up: request {follow_up_to} belongs to agent "
+                            f"'{other['agent']}', not '{agent}'."
+                        )
+                    raise ValueError(
+                        f"Cannot follow up: request {follow_up_to} belongs to a different chat."
+                    )
+                if row["delivery_status"] != "delivered":
+                    st = row["delivery_status"]
+                    if st in ("accepted", "pending", "uncertain"):
+                        raise ValueError(
+                            f"Cannot follow up on request {follow_up_to} yet because its status "
+                            f"is '{st}' (wait for delivery, or start a new request)."
+                        )
+                    raise ValueError(
+                        f"Cannot follow up on request {follow_up_to} because it was '{st}' "
+                        "(start a new request instead)."
+                    )
                 remote_context_id = row["remote_context_id"] or row["id"]
                 if row["report_outcome"] == "needs_input" and row["task_id"]:
                     parent_task_id = row["task_id"]
@@ -859,8 +907,10 @@ class Ledger:
         delivery_mode: str | None = None,
         poll_state: str | None = None,
         protocol_version: str | None = None,
+        error_summary: str | None = None,
     ) -> str:
         now_int = int(time.time())
+        cleaned_error = _preview(error_summary, 240) if error_summary else None
         with self.open() as db:
             db.execute("BEGIN IMMEDIATE")
             if status != "uncertain":
@@ -875,6 +925,7 @@ class Ledger:
                            delivery_mode=COALESCE(?, delivery_mode),
                            poll_state=COALESCE(?, poll_state),
                            protocol_version=COALESCE(?, protocol_version),
+                           summary_preview=COALESCE(?, summary_preview),
                            request=CASE WHEN ? IN ('accepted', 'rejected') THEN NULL ELSE request END,
                            updated_at=?
                        WHERE id=? AND delivery_status IN ('uncertain', 'accepted')""",
@@ -888,6 +939,7 @@ class Ledger:
                         delivery_mode,
                         poll_state,
                         protocol_version,
+                        cleaned_error,
                         status,
                         now_int,
                         key,
@@ -1381,6 +1433,7 @@ class Ledger:
                 "poll_state": row["poll_state"],
                 "last_checked_at": row["last_checked_at"],
                 "poll_error": row["poll_error"],
+                "remote_task_id": row["task_id"],
                 "can_check": bool(
                     row["delivery_status"] == "accepted"
                     and row["task_id"]

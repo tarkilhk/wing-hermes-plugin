@@ -3,6 +3,14 @@
 User-facing changes for Wing Companion (`wing`). Published archives and catalog
 entries are attached to [GitHub Releases](https://github.com/tarkilhk/wing-hermes-plugin/releases).
 
+## [0.8.3] - 2027-01-01
+
+### Fixed
+
+- **Specific follow-up and retry rejection messages.** `Ledger.prepare` now names why a `follow_up_to` or `retry_id` call was rejected (request not found, wrong agent in the same chat, different chat, still `accepted`/`pending`/`uncertain`, already `canceled`/`rejected`/`expired`, or modified retry payload) instead of returning a generic validation string.
+- **Persist rejection reasons and expose remote task IDs.** `Ledger.sent` saves `error_summary` onto rejected ledger rows (for both discovery and peer rejections), retry rejections record `poll_error` and return `error_detail`, and `list_requests` includes `remote_task_id`.
+- **Unconditional failure diagnostics on failed A2A reports.** `project_a2a_result` now attaches A2A state, delivery source, remote task ID, last progress, last poll error, and deterministic duration on all failed tasks—not only when the remote peer returned an empty error message.
+
 ## [0.8.2] - 2027-01-01
 
 ### Fixed

@@ -2466,3 +2466,101 @@ def test_unrelated_config_yaml_change_does_not_cause_false_409_on_rename(api, he
         json={"new_name": "pi-sre-2", "revision": rev1},
     )
     assert stale.status_code == 409
+
+
+def test_prepare_reports_specific_rejection_reasons_for_follow_up_and_retry(tmp_path):
+    lg = ledger.Ledger(tmp_path)
+    req_id, _ctx, _parent, _tok, _task = lg.prepare(
+        "default",
+        "pi-sre",
+        "http://pi-sre:30142",
+        "",
+        "sess-1",
+        "Check nginx logs",
+        "",
+        "",
+    )
+    lg.sent(req_id, "accepted", task_id="remote-1", delivery_mode="polling", poll_state="active")
+
+    # 1. Missing follow_up_to ID
+    with pytest.raises(ValueError, match="was not found"):
+        lg.prepare("default", "pi-sre", "http://pi-sre:30142", "", "sess-1", "More", "missing-id", "")
+
+    # 2. Wrong agent in same chat
+    with pytest.raises(ValueError, match="belongs to agent 'pi-sre', not 'other-agent'"):
+        lg.prepare("default", "other-agent", "http://other:30142", "", "sess-1", "More", req_id, "")
+
+    # 3. Different chat (must not leak agent or session details)
+    with pytest.raises(ValueError, match="belongs to a different chat"):
+        lg.prepare("default", "pi-sre", "http://pi-sre:30142", "", "sess-other", "More", req_id, "")
+
+    # 4. Target request still accepted (not yet delivered)
+    with pytest.raises(ValueError, match="status is 'accepted'"):
+        lg.prepare("default", "pi-sre", "http://pi-sre:30142", "", "sess-1", "More", req_id, "")
+
+    # 5. Target request was canceled
+    lg.cancel(req_id)
+    with pytest.raises(ValueError, match="was 'canceled'"):
+        lg.prepare("default", "pi-sre", "http://pi-sre:30142", "", "sess-1", "More", req_id, "")
+
+    # 6. Retry a non-uncertain request names its current status
+    with pytest.raises(ValueError, match="status is 'canceled'"):
+        lg.prepare("default", "pi-sre", "http://pi-sre:30142", "", "sess-1", "", "", req_id)
+
+    # 7. Retry with changed task names the exact restriction
+    with pytest.raises(ValueError, match="without changing task or follow_up_to"):
+        lg.prepare("default", "pi-sre", "http://pi-sre:30142", "", "sess-1", "Edited", "", req_id)
+
+
+def test_failed_report_with_nonempty_error_still_includes_full_diagnostics_and_rejected_summary(tmp_path):
+    # Non-empty peer failure still attaches state, source, remote_task_id, progress, poll_error, and duration.
+    rep, outcome, summary_preview, _ = ledger.project_a2a_result(
+        {
+            "id": "peer-task-77",
+            "status": {
+                "state": "TASK_STATE_FAILED",
+                "message": {
+                    "role": "ROLE_AGENT",
+                    "parts": [{"text": "Tool exited with code 1"}],
+                },
+            },
+        },
+        "req-diag-nonempty",
+        diagnostics={
+            "source": "status poll (GetTask)",
+            "remote_task_id": "peer-task-77",
+            "last_status_text": "Running alert probe",
+            "last_poll_error": "GetTask returned HTTP 503",
+            "elapsed_seconds": 42,
+        },
+    )
+    data = json.loads(rep)
+    assert outcome == "failed"
+    assert summary_preview == "Tool exited with code 1"
+    assert "A2A state: TASK_STATE_FAILED" in data["evidence"]
+    assert "Received via: status poll (GetTask)" in data["evidence"]
+    assert "Remote task ID: peer-task-77" in data["evidence"]
+    assert "Last progress: Running alert probe" in data["evidence"]
+    assert "Last poll error: GetTask returned HTTP 503" in data["evidence"]
+    assert "Duration: 42s" in data["evidence"]
+
+    # Ledger.sent(..., status='rejected', error_summary=...) persists summary_preview,
+    # and list_requests includes remote_task_id.
+    lg = ledger.Ledger(tmp_path)
+    req_id, _ctx, _parent, _tok, _task = lg.prepare(
+        "default",
+        "pi-sre",
+        "http://pi-sre:30142",
+        "",
+        "sess-rej",
+        "Check memory",
+        "",
+        "",
+    )
+    lg.sent(req_id, "rejected", error_summary="Remote agent returned HTTP 400: invalid params")
+    items = lg.list_requests(origin_profile="default", session_id="sess-rej")
+    assert len(items) == 1
+    assert items[0]["delivery_status"] == "rejected"
+    assert items[0]["summary_preview"] == "Remote agent returned HTTP 400: invalid params"
+    assert "remote_task_id" in items[0]
+
