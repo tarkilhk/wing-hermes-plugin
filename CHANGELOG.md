@@ -3,6 +3,12 @@
 User-facing changes for Wing Companion (`wing`). Published archives and catalog
 entries are attached to [GitHub Releases](https://github.com/tarkilhk/wing-hermes-plugin/releases).
 
+## [0.8.2] - 2027-01-01
+
+### Fixed
+
+- **Eliminated false `Settings changed. Reload before saving.` (409) conflicts on Remote Agent edits and renames.** Scoped the A2A HTTP `revision` hash to A2A settings, native `a2a_agents`, secret fingerprints, and avatar hashes instead of the whole-file `config.yaml` stat version, so unrelated Hermes config writes (such as upgrading Wing Companion or switching models) no longer invalidate Remote Agent revisions while file-level CAS writes remain atomic under `config_lock`.
+
 ## [0.8.1] - 2027-01-01
 
 ### Fixed

@@ -853,8 +853,17 @@ def compute_revision(
     a2a_config: dict[str, Any],
     secrets_map: dict[str, str | None],
     avatar_hashes: dict[str, str | None],
+    *,
+    native_a2a: Any = None,
 ) -> str:
-    """Compute an honest SHA-256 CAS revision over config, secret fingerprints, and avatar hashes."""
+    """Compute an honest SHA-256 CAS revision over A2A config, secrets, and avatar hashes.
+
+    Intentionally excludes unrelated whole-file ``config.yaml`` changes (such as
+    model switches or plugin upgrades) so those do not cause false 409 conflicts
+    when editing Remote Agents. File-level ``cas_version`` is still enforced
+    atomically inside ``persist_config_and_secrets``.
+    """
+    _ = cas_version  # Retained in signature for callers; write-time CAS uses store_handle.
     secret_fingerprints: dict[str, str | None] = {}
     for row in a2a_config.get("agents", []):
         name = row["agent"]
@@ -862,12 +871,13 @@ def compute_revision(
         secret_fingerprints[name] = (
             hashlib.sha256(secret.encode("utf-8")).hexdigest() if secret else None
         )
-    payload = {
-        "cas_version": repr(cas_version),
+    payload: dict[str, Any] = {
         "a2a": a2a_config,
         "secrets": secret_fingerprints,
         "avatars": avatar_hashes,
     }
+    if isinstance(native_a2a, dict) and native_a2a:
+        payload["native_a2a"] = native_a2a
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode(
         "utf-8"
     )

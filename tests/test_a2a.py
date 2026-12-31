@@ -2422,3 +2422,47 @@ def test_standalone_api_reload_evicts_stale_sibling_modules():
     assert reloaded_api.store is not stale_store
     assert hasattr(reloaded_api.store, "rename_card_unlocked")
     assert hasattr(reloaded_api.avatars, "rename_avatar")
+
+
+def test_unrelated_config_yaml_change_does_not_cause_false_409_on_rename(api, hermes_env):
+    """Unrelated writes to config.yaml (e.g. plugin update, model change) must not break A2A rename."""
+    client = TestClient(make_app(api))
+    rev0 = client.get("/api/plugins/wing/a2a/v1/config").json()["revision"]
+    saved = client.put(
+        "/api/plugins/wing/a2a/v1/config",
+        json={
+            "revision": rev0,
+            "callback_base_url": "",
+            "agents": [
+                {
+                    "agent": "pi-rse",
+                    "url": "http://pi-sre:30142",
+                    "allowed_profiles": ["default"],
+                }
+            ],
+        },
+    )
+    assert saved.status_code == 200
+    rev1 = saved.json()["revision"]
+
+    # Mutate an unrelated key in config.yaml (simulating plugin update or model change).
+    cfg_path = hermes_env / "config.yaml"
+    cfg_path.write_text(
+        cfg_path.read_text(encoding="utf-8") + "\nmodel: unrelated-change\n",
+        encoding="utf-8",
+    )
+
+    # Rename with rev1 MUST succeed without false 409!
+    renamed = client.post(
+        "/api/plugins/wing/a2a/v1/agents/pi-rse/rename",
+        json={"new_name": "pi-sre", "revision": rev1},
+    )
+    assert renamed.status_code == 200
+    assert renamed.json()["agent"] == "pi-sre"
+
+    # Real A2A change (now pi-sre) MUST still reject stale rev1 with 409.
+    stale = client.post(
+        "/api/plugins/wing/a2a/v1/agents/pi-sre/rename",
+        json={"new_name": "pi-sre-2", "revision": rev1},
+    )
+    assert stale.status_code == 409

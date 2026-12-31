@@ -186,6 +186,7 @@ def _build_host_snapshot(default_home: Path) -> tuple[Any, Any, dict[str, Any], 
         {"callback_base_url": base, "agents": canonical_agents},
         secrets_map,
         avatar_hashes,
+        native_a2a=native_map,
     )
     host_view = {
         "revision": revision,
