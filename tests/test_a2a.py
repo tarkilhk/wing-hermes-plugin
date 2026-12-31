@@ -2484,7 +2484,9 @@ def test_prepare_reports_specific_rejection_reasons_for_follow_up_and_retry(tmp_
 
     # 1. Missing follow_up_to ID
     with pytest.raises(ValueError, match="was not found"):
-        lg.prepare("default", "pi-sre", "http://pi-sre:30142", "", "sess-1", "More", "missing-id", "")
+        lg.prepare(
+            "default", "pi-sre", "http://pi-sre:30142", "", "sess-1", "More", "missing-id", ""
+        )
 
     # 2. Wrong agent in same chat
     with pytest.raises(ValueError, match="belongs to agent 'pi-sre', not 'other-agent'"):
@@ -2512,7 +2514,9 @@ def test_prepare_reports_specific_rejection_reasons_for_follow_up_and_retry(tmp_
         lg.prepare("default", "pi-sre", "http://pi-sre:30142", "", "sess-1", "Edited", "", req_id)
 
 
-def test_failed_report_with_nonempty_error_still_includes_full_diagnostics_and_rejected_summary(tmp_path):
+def test_failed_report_with_nonempty_error_still_includes_full_diagnostics_and_rejected_summary(
+    tmp_path,
+):
     # Non-empty peer failure still attaches state, source, remote_task_id, progress, poll_error, and duration.
     rep, outcome, summary_preview, _ = ledger.project_a2a_result(
         {
@@ -2563,4 +2567,3 @@ def test_failed_report_with_nonempty_error_still_includes_full_diagnostics_and_r
     assert items[0]["delivery_status"] == "rejected"
     assert items[0]["summary_preview"] == "Remote agent returned HTTP 400: invalid params"
     assert "remote_task_id" in items[0]
-

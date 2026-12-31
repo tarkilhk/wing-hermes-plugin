@@ -583,8 +583,6 @@ def project_a2a_result(
         if fallback_text:
             summary = hermes_bridge.redact_outbound(fallback_text)
 
-    synthesized_summary = not bool(summary.strip())
-
     if outcome == "failed":
         diag = diagnostics if isinstance(diagnostics, dict) else {}
         remote_task_id = str(
@@ -792,7 +790,10 @@ class Ledger:
                         ).fetchone()
                         if not other:
                             raise ValueError(f"Cannot retry: request {retry_id} was not found.")
-                        if other["origin_profile"] == origin_profile and other["session"] == session:
+                        if (
+                            other["origin_profile"] == origin_profile
+                            and other["session"] == session
+                        ):
                             raise ValueError(
                                 f"Cannot retry: request {retry_id} belongs to agent "
                                 f"'{other['agent']}', not '{agent}'."
