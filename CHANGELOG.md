@@ -3,6 +3,24 @@
 User-facing changes for Wing Companion (`wing`). Published archives and catalog
 entries are attached to [GitHub Releases](https://github.com/tarkilhk/wing-hermes-plugin/releases).
 
+## [0.8.1] - 2027-01-01
+
+### Fixed
+
+- **Richer remote A2A failure reasons and diagnostics.** Extracts failure
+  details from plain-string `status.message`, structured `data` error objects,
+  `status`/`task` error and `metadata` fields, and `task.history` agent
+  messages; distinguishes empty `FAILED`, `CANCELED`, and `REJECTED` states;
+  attaches safe, secret-scrubbed diagnostics (A2A state, delivery path, remote
+  task ID, last progress, last poll error, and duration) to failed reports;
+  preserves HTTP 4xx/5xx and JSON-RPC error details on dispatch/polling; and
+  logs failed task summaries and payload key shapes to the gateway log.
+- **In-place plugin upgrade hot-reload safety.** Evicts stale synthetic
+  `_wing_a2a_pkg_*` sibling modules in `a2a/api.py` when `dashboard/plugin_api.py`
+  is reloaded standalone, preventing `AttributeError` failures (such as
+  `rename_card_unlocked` missing after upgrading from 0.7.x to 0.8.x) without
+  requiring a manual gateway restart.
+
 ## [0.8.0] - 2026-12-31
 
 ### Added

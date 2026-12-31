@@ -1,5 +1,5 @@
 name: wing
-version: "0.8.0"
+version: "0.8.1"
 description: "Wing Companion for the Wing Android app and Hermes Desktop: A2UI interactive forms and cards, email draft cards, Wing session index, provider quota history, and async A2A remote agents."
 license: MIT
 requires_hermes: ">=0.23.0"
