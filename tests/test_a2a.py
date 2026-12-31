@@ -85,7 +85,7 @@ def test_config_never_writes_secret_reference_or_card_to_yaml(api, hermes_env):
     assert data["agents"] == []
     rev = data["revision"]
 
-    secret = "secret_token_for_pi_sre_123456"
+    secret = "secret_token_for_researcher_123456"
     saved = client.put(
         "/api/plugins/wing/a2a/v1/config",
         json={
@@ -93,8 +93,8 @@ def test_config_never_writes_secret_reference_or_card_to_yaml(api, hermes_env):
             "callback_base_url": "https://gateway.example.org",
             "agents": [
                 {
-                    "agent": "pi-sre",
-                    "url": "https://pi-sre.example.org",
+                    "agent": "researcher",
+                    "url": "https://researcher.example.org",
                     "token": secret,
                     "allowed_profiles": ["default", "ops-bot"],
                     "appearance": {"shape": "hex", "color": "teal"},
@@ -117,15 +117,15 @@ def test_config_never_writes_secret_reference_or_card_to_yaml(api, hermes_env):
     assert "wing_a2a" in parsed["platform_toolsets"]["cli"]
     wing_settings_yaml = yaml.safe_dump(parsed["plugins"]["entries"]["wing"]["settings"]["a2a"])
     assert "${" not in wing_settings_yaml
-    assert parsed["a2a_agents"]["pi-sre"]["url"] == "https://pi-sre.example.org"
-    assert parsed["a2a_agents"]["pi-sre"]["auth"] == {
+    assert parsed["a2a_agents"]["researcher"]["url"] == "https://researcher.example.org"
+    assert parsed["a2a_agents"]["researcher"]["auth"] == {
         "type": "bearer",
-        "token": "${PI_SRE_A2A_BEARER}",
+        "token": "${RESEARCHER_A2A_BEARER}",
     }
 
     # Secret lives strictly in default .env
     env_text = (hermes_env / ".env").read_text()
-    assert f"PI_SRE_A2A_BEARER={secret}" in env_text
+    assert f"RESEARCHER_A2A_BEARER={secret}" in env_text
 
     # Changing URL without providing a fresh secret MUST be rejected (409)
     url_change_no_secret = client.put(
@@ -135,7 +135,7 @@ def test_config_never_writes_secret_reference_or_card_to_yaml(api, hermes_env):
             "callback_base_url": "https://gateway.example.org",
             "agents": [
                 {
-                    "agent": "pi-sre",
+                    "agent": "researcher",
                     "url": "https://evil.example.org",
                     "token": "",
                     "allowed_profiles": ["default", "ops-bot"],
@@ -153,8 +153,8 @@ def test_config_never_writes_secret_reference_or_card_to_yaml(api, hermes_env):
             "callback_base_url": "https://gateway.example.org",
             "agents": [
                 {
-                    "agent": "pi-sre",
-                    "url": "https://pi-sre.example.org",
+                    "agent": "researcher",
+                    "url": "https://researcher.example.org",
                     "token": "rotated_secret_token_987654321",
                     "allowed_profiles": ["default", "ops-bot"],
                 }
@@ -186,9 +186,9 @@ def test_avatar_upload_etag_and_profile_scoping(api, hermes_env, monkeypatch):
             "callback_base_url": "https://gateway.example.org",
             "agents": [
                 {
-                    "agent": "pi-sre",
-                    "url": "https://pi-sre.example.org",
-                    "token": "secret_token_for_pi_sre_123456",
+                    "agent": "researcher",
+                    "url": "https://researcher.example.org",
+                    "token": "secret_token_for_researcher_123456",
                     "allowed_profiles": ["default", "ops-bot"],
                 }
             ],
@@ -197,7 +197,7 @@ def test_avatar_upload_etag_and_profile_scoping(api, hermes_env, monkeypatch):
 
     # Reject non-image bytes
     bad = client.put(
-        "/api/plugins/wing/a2a/v1/agents/pi-sre/avatar",
+        "/api/plugins/wing/a2a/v1/agents/researcher/avatar",
         content=b"not-an-image",
         headers={"Content-Type": "image/png"},
     )
@@ -205,27 +205,27 @@ def test_avatar_upload_etag_and_profile_scoping(api, hermes_env, monkeypatch):
 
     # Upload PNG via base64 JSON
     uploaded = client.put(
-        "/api/plugins/wing/a2a/v1/agents/pi-sre/avatar",
+        "/api/plugins/wing/a2a/v1/agents/researcher/avatar",
         json={"content_type": "image/png", "data_base64": base64.b64encode(PNG_BYTES).decode()},
     )
     assert uploaded.status_code == 200
     etag = uploaded.json()["avatar_hash"]
     assert etag
 
-    got = client.get("/api/plugins/wing/a2a/v1/agents/pi-sre/avatar")
+    got = client.get("/api/plugins/wing/a2a/v1/agents/researcher/avatar")
     assert got.status_code == 200
     assert got.content == PNG_BYTES
     assert got.headers["content-type"] == "image/png"
 
-    # Secondary profile allowed -> sees pi-sre read-only and can read avatar
+    # Secondary profile allowed -> sees researcher read-only and can read avatar
     monkeypatch.setenv("HERMES_HOME", str(hermes_env / "profiles" / "ops-bot"))
     ops_cfg = client.get("/api/plugins/wing/a2a/v1/config")
     assert ops_cfg.status_code == 200
     assert ops_cfg.json()["scope"] == "profile"
     assert ops_cfg.json()["writable"] is False
-    assert [a["agent"] for a in ops_cfg.json()["agents"]] == ["pi-sre"]
+    assert [a["agent"] for a in ops_cfg.json()["agents"]] == ["researcher"]
     assert "url" not in ops_cfg.json()["agents"][0]
-    assert client.get("/api/plugins/wing/a2a/v1/agents/pi-sre/avatar").status_code == 200
+    assert client.get("/api/plugins/wing/a2a/v1/agents/researcher/avatar").status_code == 200
 
     # Non-default write rejected
     assert (
@@ -241,18 +241,18 @@ def test_avatar_upload_etag_and_profile_scoping(api, hermes_env, monkeypatch):
     travel_cfg = client.get("/api/plugins/wing/a2a/v1/config")
     assert travel_cfg.status_code == 200
     assert travel_cfg.json()["agents"] == []
-    assert client.get("/api/plugins/wing/a2a/v1/agents/pi-sre/avatar").status_code == 404
+    assert client.get("/api/plugins/wing/a2a/v1/agents/researcher/avatar").status_code == 404
 
 
 def test_ledger_scoping_superseding_and_active_requests(tmp_path):
     db = ledger.Ledger(tmp_path / "a2a")
-    secret = "secret_token_for_pi_sre_123456"
+    secret = "secret_token_for_researcher_123456"
 
     # Prepare & accept on ops-bot
     key1, remote_ctx1, parent_task1, push_tok1, task_text1 = db.prepare(
         "ops-bot",
-        "pi-sre",
-        "https://pi-sre.example.org",
+        "researcher",
+        "https://researcher.example.org",
         "https://gw.example.org/a2a/notifications",
         "sess-1",
         "Check error logs",
@@ -297,8 +297,8 @@ def test_ledger_scoping_superseding_and_active_requests(tmp_path):
     with pytest.raises(ValueError):
         db.prepare(
             "default",
-            "pi-sre",
-            "https://pi-sre.example.org",
+            "researcher",
+            "https://researcher.example.org",
             "https://gw.example.org/a2a/notifications",
             "sess-1",
             "Yes include dev",
@@ -309,8 +309,8 @@ def test_ledger_scoping_superseding_and_active_requests(tmp_path):
     # Valid follow-up on ops-bot supersedes key1 and reuses A2A contextId + taskId!
     key2, remote_ctx2, parent_task2, push_tok2, task_text2 = db.prepare(
         "ops-bot",
-        "pi-sre",
-        "https://pi-sre.example.org",
+        "researcher",
+        "https://researcher.example.org",
         "https://gw.example.org/a2a/notifications",
         "sess-1",
         "Yes include dev",
@@ -342,14 +342,14 @@ def test_ledger_scoping_superseding_and_active_requests(tmp_path):
             }
         },
     )
-    assert db.receive(body2, signature=sig2, secrets={"pi-sre": secret}) == ("accepted", key2)
+    assert db.receive(body2, signature=sig2, secrets={"researcher": secret}) == ("accepted", key2)
     db.finish(key2, "delivered")
     assert db.list_requests(origin_profile="ops-bot", active_only=True) == []
 
 
 def test_host_broker_multi_profile_dispatch_and_revocation(api, hermes_env, monkeypatch):
-    # Save config with pi-sre allowed for default and ops-bot via the real API
-    secret = "secret_token_for_pi_sre_123456"
+    # Save config with researcher allowed for default and ops-bot via the real API
+    secret = "secret_token_for_researcher_123456"
     client = TestClient(make_app(api))
     cfg_rev = client.get("/api/plugins/wing/a2a/v1/config").json()["revision"]
     saved = client.put(
@@ -359,8 +359,8 @@ def test_host_broker_multi_profile_dispatch_and_revocation(api, hermes_env, monk
             "callback_base_url": "https://gateway.example.org",
             "agents": [
                 {
-                    "agent": "pi-sre",
-                    "url": "https://pi-sre.example.org",
+                    "agent": "researcher",
+                    "url": "https://researcher.example.org",
                     "token": secret,
                     "allowed_profiles": ["default", "ops-bot"],
                 }
@@ -433,7 +433,7 @@ def test_host_broker_multi_profile_dispatch_and_revocation(api, hermes_env, monk
                 "action": "dispatch",
                 "origin_profile": "ops-bot",
                 "session_id": "sess-ops",
-                "agent": "pi-sre",
+                "agent": "researcher",
                 "task": "Inspect nginx errors",
                 "follow_up_to": "",
                 "retry_id": "",
@@ -452,7 +452,7 @@ def test_host_broker_multi_profile_dispatch_and_revocation(api, hermes_env, monk
                 "action": "dispatch",
                 "origin_profile": "travel",
                 "session_id": "sess-travel",
-                "agent": "pi-sre",
+                "agent": "researcher",
                 "task": "Should fail",
                 "follow_up_to": "",
                 "retry_id": "",
@@ -567,7 +567,7 @@ def test_discovery_sanitizes_untrusted_card_metadata():
             {
                 "protocolBinding": "JSONRPC",
                 "protocolVersion": "1.0",
-                "url": "https://pi-sre.example.org/a2a",
+                "url": "https://researcher.example.org/a2a",
             }
         ],
         "skills": [{"id": "log-triage", "name": "Log Triage"}, {"id": "log-triage"}],
@@ -641,7 +641,7 @@ def test_delegate_async_rejects_forbidden_contexts_without_calling_broker(hermes
     )
     redacted_res = json.loads(
         tool.delegate_async(
-            {"agent": "pi-sre", "task": "Fetch https://example.org?token=abc123"},
+            {"agent": "researcher", "task": "Fetch https://example.org?token=abc123"},
             ctx=redact_ctx,
             session_id="s5",
         )
@@ -660,8 +660,8 @@ def test_agent_card_echoing_bearer_is_rejected_and_not_cached(api, hermes_env, m
             "callback_base_url": "https://gateway.example.org",
             "agents": [
                 {
-                    "agent": "pi-sre",
-                    "url": "https://pi-sre.example.org",
+                    "agent": "researcher",
+                    "url": "https://researcher.example.org",
                     "token": secret,
                     "allowed_profiles": ["default"],
                 }
@@ -672,14 +672,14 @@ def test_agent_card_echoing_bearer_is_rejected_and_not_cached(api, hermes_env, m
         api._a2a_api,
         "_run_discovery",
         lambda *_a, **_k: {
-            "name": "Pi SRE",
+            "name": "Researcher",
             "description": f"Oops echoed {secret}",
             "skills": [],
         },
     )
     res = client.post(
         "/api/plugins/wing/a2a/v1/agents/test",
-        json={"agent": "pi-sre", "url": "https://pi-sre.example.org", "token": ""},
+        json={"agent": "researcher", "url": "https://researcher.example.org", "token": ""},
     )
     assert res.status_code == 200
     assert res.json()["ok"] is False
@@ -699,9 +699,9 @@ def test_revoked_profile_cannot_read_historical_requests_and_oversized_avatar_re
             "callback_base_url": "https://gateway.example.org",
             "agents": [
                 {
-                    "agent": "pi-sre",
-                    "url": "https://pi-sre.example.org",
-                    "token": "secret_token_for_pi_sre_123456",
+                    "agent": "researcher",
+                    "url": "https://researcher.example.org",
+                    "token": "secret_token_for_researcher_123456",
                     "allowed_profiles": ["default", "ops-bot"],
                 }
             ],
@@ -717,7 +717,7 @@ def test_revoked_profile_cannot_read_historical_requests_and_oversized_avatar_re
     )
     assert (
         client.put(
-            "/api/plugins/wing/a2a/v1/agents/pi-sre/avatar",
+            "/api/plugins/wing/a2a/v1/agents/researcher/avatar",
             content=wide_png,
             headers={"Content-Type": "image/png"},
         ).status_code
@@ -727,7 +727,7 @@ def test_revoked_profile_cannot_read_historical_requests_and_oversized_avatar_re
     # Stale revision on avatar upload rejected (409)
     assert (
         client.put(
-            "/api/plugins/wing/a2a/v1/agents/pi-sre/avatar",
+            "/api/plugins/wing/a2a/v1/agents/researcher/avatar",
             json={
                 "revision": "stale-rev",
                 "content_type": "image/png",
@@ -737,12 +737,12 @@ def test_revoked_profile_cannot_read_historical_requests_and_oversized_avatar_re
         == 409
     )
 
-    # Seed a request for ops-bot, then revoke ops-bot from pi-sre
+    # Seed a request for ops-bot, then revoke ops-bot from researcher
     db = ledger.Ledger(store.a2a_data_dir(hermes_env))
     db.prepare(
         "ops-bot",
-        "pi-sre",
-        "https://pi-sre.example.org",
+        "researcher",
+        "https://researcher.example.org",
         "https://gateway.example.org/a2a/notifications",
         "sess-ops",
         "Check secrets",
@@ -756,8 +756,8 @@ def test_revoked_profile_cannot_read_historical_requests_and_oversized_avatar_re
             "callback_base_url": "https://gateway.example.org",
             "agents": [
                 {
-                    "agent": "pi-sre",
-                    "url": "https://pi-sre.example.org",
+                    "agent": "researcher",
+                    "url": "https://researcher.example.org",
                     "token": "",
                     "allowed_profiles": ["default"],
                 }
@@ -812,7 +812,7 @@ def test_delegate_async_admits_verified_local_gui_and_existing_local_chats(herme
     def fake_call_broker(_home, payload):
         calls.append(payload)
         if payload["action"] == "list_allowed":
-            return {"agents": ["pi-sre"], "receiver_ready": True}
+            return {"agents": ["researcher"], "receiver_ready": True}
         return {"status": "accepted", "request_id": "req-1"}
 
     monkeypatch.setattr(broker, "call_broker", fake_call_broker)
@@ -832,10 +832,10 @@ def test_delegate_async_admits_verified_local_gui_and_existing_local_chats(herme
     # 1. Live Wing Android / Desktop direct chat: platform=local, launch_source=gui
     gui_ctx = _make_gateway_ctx(profile="ops-bot")
     listed = json.loads(tool.delegate_async({}, ctx=gui_ctx, session_id="sess-gui-1"))
-    assert listed == {"agents": ["pi-sre"], "receiver_ready": True}
+    assert listed == {"agents": ["researcher"], "receiver_ready": True}
     dispatched = json.loads(
         tool.delegate_async(
-            {"agent": "pi-sre", "task": "Check error logs"},
+            {"agent": "researcher", "task": "Check error logs"},
             ctx=gui_ctx,
             session_id="sess-gui-1",
         )
@@ -846,7 +846,7 @@ def test_delegate_async_admits_verified_local_gui_and_existing_local_chats(herme
         "action": "dispatch",
         "origin_profile": "ops-bot",
         "session_id": "sess-gui-1",
-        "agent": "pi-sre",
+        "agent": "researcher",
         "task": "Check error logs",
         "follow_up_to": "",
         "retry_id": "",
@@ -869,13 +869,13 @@ def test_delegate_async_admits_verified_local_gui_and_existing_local_chats(herme
     )
     turn1_ctx = _make_gateway_ctx(profile="default")
     assert json.loads(tool.delegate_async({}, ctx=turn1_ctx, session_id="sess-gui-turn1")) == {
-        "agents": ["pi-sre"],
+        "agents": ["researcher"],
         "receiver_ready": True,
     }
     assert (
         json.loads(
             tool.delegate_async(
-                {"agent": "pi-sre", "task": "First turn ping"},
+                {"agent": "researcher", "task": "First turn ping"},
                 ctx=turn1_ctx,
                 session_id="sess-gui-turn1",
             )
@@ -891,11 +891,11 @@ def test_delegate_async_admits_verified_local_gui_and_existing_local_chats(herme
     )
     assert json.loads(tool.delegate_async({}, ctx=host_iso_ctx, session_id="sess-gui-2"))[
         "agents"
-    ] == ["pi-sre"]
+    ] == ["researcher"]
     assert (
         json.loads(
             tool.delegate_async(
-                {"agent": "pi-sre", "task": "Ping"},
+                {"agent": "researcher", "task": "Ping"},
                 ctx=host_iso_ctx,
                 session_id="sess-gui-2",
             )
@@ -915,12 +915,12 @@ def test_delegate_async_admits_verified_local_gui_and_existing_local_chats(herme
             session_source=lambda s=src: s,
         )
         assert json.loads(tool.delegate_async({}, ctx=ctx, session_id=f"sess-{src}"))["agents"] == [
-            "pi-sre"
+            "researcher"
         ]
         assert (
             json.loads(
                 tool.delegate_async(
-                    {"agent": "pi-sre", "task": "Check health"},
+                    {"agent": "researcher", "task": "Check health"},
                     ctx=ctx,
                     session_id=f"sess-{src}",
                 )
@@ -1097,7 +1097,7 @@ def test_delegate_async_rejects_unverified_or_conflicting_gui_and_forbidden_cont
 
     dispatch_res = json.loads(
         tool.delegate_async(
-            {"agent": "pi-sre", "task": "Check logs"},
+            {"agent": "researcher", "task": "Check logs"},
             ctx=ctx,
             session_id="sess-neg",
             **call_kwargs,
@@ -1127,7 +1127,7 @@ def test_delegate_async_preserves_redaction_in_verified_gui_chat(hermes_env, mon
     )
     res = json.loads(
         tool.delegate_async(
-            {"agent": "pi-sre", "task": "Use token=super-secret-value"},
+            {"agent": "researcher", "task": "Use token=super-secret-value"},
             ctx=ctx,
             session_id="sess-gui-redact",
         )
