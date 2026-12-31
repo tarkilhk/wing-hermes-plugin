@@ -40,6 +40,8 @@ def test_installed_plugin_loads_routes_through_native_loader(tmp_path, monkeypat
             "/a2a/v1/config",
             "/a2a/v1/agents/test",
             "/a2a/v1/requests",
+            "/a2a/v1/requests/{request_id}/cancel",
+            "/a2a/v1/requests/{request_id}/check",
             "/a2a/v1/agents/{agent}/avatar",
         }
     finally:

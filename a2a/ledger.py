@@ -1,4 +1,4 @@
-"""Task tracking and authenticated reply delivery. No network I/O in transactions."""
+"""Durable A2A task tracking, standard A2A result projection, and authenticated push intake."""
 
 from __future__ import annotations
 
@@ -6,17 +6,29 @@ import hashlib
 import hmac
 import json
 import os
+import re
+import secrets as py_secrets
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
+from . import hermes_bridge
+
 LIFETIME = 24 * 60 * 60
-STATES = {
-    "TASK_STATE_COMPLETED": "completed",
-    "TASK_STATE_FAILED": "failed",
-    "TASK_STATE_INPUT_REQUIRED": "needs_input",
+_MAX_REPORT_BYTES = 8192
+_MAX_EVIDENCE_ITEMS = 12
+_SIG_RE = re.compile(r"sha256=[0-9a-f]{64}")
+
+_OUTCOME_MAP = {
+    hermes_bridge.STATE_COMPLETED: "completed",
+    hermes_bridge.STATE_INPUT_REQUIRED: "needs_input",
+    hermes_bridge.STATE_AUTH_REQUIRED: "needs_input",
+    hermes_bridge.STATE_FAILED: "failed",
+    hermes_bridge.STATE_REJECTED: "failed",
+    hermes_bridge.STATE_CANCELED: "failed",
 }
 
 _SCHEMA = """CREATE TABLE IF NOT EXISTS requests (
@@ -39,13 +51,128 @@ _SCHEMA = """CREATE TABLE IF NOT EXISTS requests (
     summary_preview TEXT,
     question TEXT,
     report TEXT,
-    report_hash BLOB
+    report_hash BLOB,
+    remote_context_id TEXT,
+    rpc_url TEXT,
+    tenant TEXT,
+    push_token TEXT,
+    push_registered INTEGER NOT NULL DEFAULT 0,
+    status_text TEXT,
+    delivery_mode TEXT,
+    poll_state TEXT,
+    last_checked_at INTEGER,
+    poll_error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_requests_profile_session
     ON requests (origin_profile, session, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_requests_status
     ON requests (delivery_status, updated_at DESC);
 """
+
+_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("remote_context_id", "TEXT"),
+    ("rpc_url", "TEXT"),
+    ("tenant", "TEXT"),
+    ("push_token", "TEXT"),
+    ("push_registered", "INTEGER NOT NULL DEFAULT 0"),
+    ("status_text", "TEXT"),
+    ("delivery_mode", "TEXT"),
+    ("poll_state", "TEXT"),
+    ("last_checked_at", "INTEGER"),
+    ("poll_error", "TEXT"),
+    ("artifacts_json", "TEXT"),
+    ("protocol_version", "TEXT"),
+)
+
+_MAX_ARTIFACTS_JSON_BYTES = 192 * 1024
+
+
+def _merge_stored_artifact(
+    existing_json: str | None,
+    artifact: Any,
+    *,
+    append: bool = False,
+) -> str | None:
+    """Merge an incoming A2A artifactUpdate artifact into bounded JSON storage."""
+    if not isinstance(artifact, dict):
+        return existing_json
+    items: list[dict[str, Any]] = []
+    if isinstance(existing_json, str) and existing_json.strip():
+        try:
+            decoded = json.loads(existing_json)
+            if isinstance(decoded, list):
+                items = [item for item in decoded if isinstance(item, dict)]
+        except Exception:
+            items = []
+
+    artifact_id = artifact.get("artifactId") or artifact.get("id")
+    matched_index: int | None = None
+    if isinstance(artifact_id, str) and artifact_id.strip():
+        for idx, existing in enumerate(items):
+            existing_id = existing.get("artifactId") or existing.get("id")
+            if existing_id == artifact_id:
+                matched_index = idx
+                break
+
+    if matched_index is not None and append:
+        merged = dict(items[matched_index])
+        prev_parts = merged.get("parts") if isinstance(merged.get("parts"), list) else []
+        new_parts = artifact.get("parts") if isinstance(artifact.get("parts"), list) else []
+        merged["parts"] = [*prev_parts, *new_parts]
+        items[matched_index] = merged
+    elif matched_index is not None:
+        items[matched_index] = dict(artifact)
+    else:
+        items.append(dict(artifact))
+
+    encoded = json.dumps(items, ensure_ascii=False)
+    if len(encoded.encode("utf-8")) > _MAX_ARTIFACTS_JSON_BYTES:
+        return existing_json
+    return encoded
+
+
+def _attach_stored_artifacts(event: dict[str, Any], stored_json: str | None) -> dict[str, Any]:
+    """Attach previously received artifactUpdate payloads onto a terminal status event."""
+    if not isinstance(stored_json, str) or not stored_json.strip():
+        return event
+    try:
+        stored = json.loads(stored_json)
+    except Exception:
+        return event
+    if not isinstance(stored, list) or not stored:
+        return event
+    stored_dicts = [item for item in stored if isinstance(item, dict)]
+    if not stored_dicts:
+        return event
+
+    if isinstance(event.get("task"), dict):
+        task_copy = dict(event["task"])
+        existing = (
+            task_copy.get("artifacts") if isinstance(task_copy.get("artifacts"), list) else []
+        )
+        if not existing:
+            task_copy["artifacts"] = stored_dicts
+            out = dict(event)
+            out["task"] = task_copy
+            return out
+        return event
+
+    if isinstance(event.get("statusUpdate"), dict):
+        su_copy = dict(event["statusUpdate"])
+        existing = su_copy.get("artifacts") if isinstance(su_copy.get("artifacts"), list) else []
+        if not existing:
+            su_copy["artifacts"] = stored_dicts
+            out = dict(event)
+            out["statusUpdate"] = su_copy
+            return out
+        return event
+
+    existing = event.get("artifacts") if isinstance(event.get("artifacts"), list) else []
+    if not existing:
+        out = dict(event)
+        out["artifacts"] = stored_dicts
+        return out
+    return event
 
 
 class Refusal(Exception):
@@ -62,60 +189,266 @@ def _preview(text: str, limit: int) -> str:
     return " ".join(text.split())[:limit]
 
 
-def parse_report(event: object) -> tuple[str, str, str, str, str, str | None]:
-    """Project a terminal A2A Task onto the closed v3 report schema used in chat."""
-    if not isinstance(event, dict) or set(event) != {"task"}:
-        raise ValueError()
-    task = event["task"]
-    if not isinstance(task, dict):
-        raise ValueError()
-    key, task_id = task["contextId"], task["id"]
-    status = task["status"]
-    if not isinstance(status, dict):
-        raise ValueError()
-    outcome = STATES[status["state"]]
-    message = status["message"]
+def _truncate_utf8(text: str, max_bytes: int, suffix: str = " …[truncated]") -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    suffix_bytes = suffix.encode("utf-8")
+    budget = max(0, max_bytes - len(suffix_bytes))
+    trimmed = encoded[:budget].decode("utf-8", errors="ignore").rstrip()
+    return trimmed + suffix if trimmed else suffix.strip()
+
+
+def _collect_evidence_from_parts(parts: Any, evidence: list[str], seen: set[str]) -> None:
+    if not isinstance(parts, list):
+        return
+    for part in parts:
+        if len(evidence) >= _MAX_EVIDENCE_ITEMS or not isinstance(part, dict):
+            continue
+        url = part.get("url")
+        if isinstance(url, str) and url.strip():
+            label = str(part.get("filename") or part.get("name") or "").strip()
+            entry = f"{label}: {url.strip()}" if label else url.strip()
+            if entry not in seen:
+                seen.add(entry)
+                evidence.append(entry[:300])
+            continue
+        file_obj = part.get("file")
+        if isinstance(file_obj, dict) and isinstance(file_obj.get("fileWithUri"), str):
+            uri = file_obj["fileWithUri"].strip()
+            if uri:
+                label = str(file_obj.get("name") or "").strip()
+                entry = f"{label}: {uri}" if label else uri
+                if entry not in seen:
+                    seen.add(entry)
+                    evidence.append(entry[:300])
+
+
+def _extract_prose_from_parts(payload: Any) -> str:
+    """Extract text/data parts (excluding file-URI parts already captured in evidence)."""
+    if not isinstance(payload, dict):
+        return ""
+    msg = payload.get("message", payload)
+    parts = msg.get("parts") if isinstance(msg, dict) else None
+    if not isinstance(parts, list):
+        return ""
+    non_uri_parts = [
+        p
+        for p in parts
+        if isinstance(p, dict)
+        and not (
+            (isinstance(p.get("url"), str) and p["url"].strip())
+            or (isinstance(p.get("file"), dict) and isinstance(p["file"].get("fileWithUri"), str))
+        )
+    ]
+    if not non_uri_parts:
+        return ""
+    return hermes_bridge.extract_text({"parts": non_uri_parts}).strip()
+
+
+def _extract_structured_data_part(message: Any) -> dict[str, Any] | None:
     if not isinstance(message, dict):
-        raise ValueError()
-    parts = message["parts"]
-    if (
-        not isinstance(key, str)
-        or not isinstance(task_id, str)
-        or not task_id
-        or message["role"] != "ROLE_AGENT"
-        or not isinstance(message["messageId"], str)
-        or not message["messageId"]
-        or message.get("contextId", key) != key
-        or message.get("taskId", task_id) != task_id
-        or not isinstance(parts, list)
-        or len(parts) != 1
-        or not isinstance(parts[0], dict)
-        or set(parts[0]) != {"data"}
-    ):
-        raise ValueError()
-    data = parts[0]["data"]
-    fields = {"summary", "evidence"}
-    if outcome == "needs_input":
-        fields.add("question")
-    if (
-        not isinstance(data, dict)
-        or set(data) != fields
-        or any(not isinstance(data[k], str) or not data[k].strip() for k in fields - {"evidence"})
-        or not isinstance(data["evidence"], list)
-        or any(not isinstance(x, str) for x in data["evidence"])
-    ):
-        raise ValueError()
-    report = json.dumps(
-        {"outcome": outcome, "context_id": key, **data},
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
+        return None
+    parts = message.get("parts")
+    if not isinstance(parts, list) or len(parts) != 1:
+        return None
+    part = parts[0]
+    if not isinstance(part, dict) or not isinstance(part.get("data"), dict):
+        return None
+    data = part["data"]
+    if isinstance(data.get("summary"), str) and data["summary"].strip():
+        return data
+    return None
+
+
+def _build_bounded_report(
+    *,
+    outcome: str,
+    context_id: str,
+    summary: str,
+    evidence: list[str],
+    question: str | None = None,
+) -> tuple[str, str, str | None]:
+    clean_summary = summary.strip() or (
+        "Remote agent requested additional input."
+        if outcome == "needs_input"
+        else "Remote agent task failed."
+        if outcome == "failed"
+        else "Remote agent completed."
     )
-    if len(report.encode("utf-8")) > 8192:
-        raise ValueError()
-    summary_preview = _preview(data["summary"], 240)
-    question = data["question"].strip()[:500] if outcome == "needs_input" else None
-    return key, task_id, report, outcome, summary_preview, question
+    clean_question = (question.strip()[:500] if isinstance(question, str) else "") or None
+    if outcome == "needs_input" and not clean_question:
+        clean_question = clean_summary[:500]
+
+    clean_evidence = [
+        item.strip()[:300] for item in evidence if isinstance(item, str) and item.strip()
+    ]
+    clean_evidence = clean_evidence[:_MAX_EVIDENCE_ITEMS]
+
+    def _serialize(sum_text: str, ev_list: list[str], q_text: str | None) -> str:
+        payload: dict[str, Any] = {
+            "outcome": outcome,
+            "context_id": context_id,
+            "summary": sum_text,
+            "evidence": ev_list,
+        }
+        if outcome == "needs_input" and q_text:
+            payload["question"] = q_text
+        return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    report = _serialize(clean_summary, clean_evidence, clean_question)
+    if len(report.encode("utf-8")) > _MAX_REPORT_BYTES:
+        # First trim evidence list, then fit summary cleanly inside _MAX_REPORT_BYTES.
+        ev_list = list(clean_evidence)
+        while (
+            ev_list
+            and len(_serialize(clean_summary, ev_list, clean_question).encode("utf-8"))
+            > _MAX_REPORT_BYTES
+        ):
+            ev_list.pop()
+        overhead = len(_serialize("", ev_list, clean_question).encode("utf-8"))
+        budget = max(256, _MAX_REPORT_BYTES - overhead - 64)
+        clean_summary = _truncate_utf8(clean_summary, budget)
+        report = _serialize(clean_summary, ev_list, clean_question)
+        while len(report.encode("utf-8")) > _MAX_REPORT_BYTES and budget > 64:
+            budget = max(64, budget - 256)
+            clean_summary = _truncate_utf8(clean_summary, budget)
+            report = _serialize(clean_summary, ev_list, clean_question)
+
+    return report, _preview(clean_summary, 240), clean_question
+
+
+def project_a2a_result(
+    payload: Any,
+    request_id: str,
+    *,
+    secret_to_scrub: str | None = None,
+) -> tuple[str, str, str, str | None]:
+    """Project a standard A2A Task, statusUpdate, or Message onto Wing's chat report JSON."""
+    if not isinstance(payload, dict):
+        raise ValueError("Invalid A2A result payload.")
+
+    inner = payload
+    if isinstance(payload.get("task"), dict):
+        inner = payload["task"]
+    elif isinstance(payload.get("statusUpdate"), dict):
+        inner = payload["statusUpdate"]
+    elif isinstance(payload.get("message"), dict) and "status" not in payload:
+        inner = payload["message"]
+
+    status_obj = inner.get("status") if isinstance(inner.get("status"), dict) else None
+    if status_obj is not None:
+        state = hermes_bridge.normalize_state(status_obj.get("state"))
+        outcome = _OUTCOME_MAP.get(state)
+        if outcome is None:
+            raise ValueError(f"Non-deliverable A2A state: {status_obj.get('state')}")
+        status_message = (
+            status_obj.get("message") if isinstance(status_obj.get("message"), dict) else None
+        )
+        artifacts = inner.get("artifacts") if isinstance(inner.get("artifacts"), list) else []
+    elif isinstance(inner.get("parts"), list):
+        outcome = "completed"
+        status_message = inner
+        artifacts = []
+    else:
+        raise ValueError("Unrecognized A2A payload.")
+
+    summary = ""
+    evidence: list[str] = []
+    seen_evidence: set[str] = set()
+    question: str | None = None
+
+    structured = _extract_structured_data_part(status_message)
+    if structured is not None:
+        summary = str(structured.get("summary") or "").strip()
+        raw_ev = structured.get("evidence")
+        if isinstance(raw_ev, list):
+            for item in raw_ev:
+                if isinstance(item, str) and item.strip() and item.strip() not in seen_evidence:
+                    seen_evidence.add(item.strip())
+                    evidence.append(item.strip())
+        if isinstance(structured.get("question"), str) and structured["question"].strip():
+            question = structured["question"].strip()
+    else:
+        text_blocks: list[str] = []
+        seen_blocks: set[str] = set()
+        for art in artifacts:
+            if not isinstance(art, dict):
+                continue
+            _collect_evidence_from_parts(art.get("parts"), evidence, seen_evidence)
+            art_text = _extract_prose_from_parts(art)
+            if art_text and art_text not in seen_blocks:
+                seen_blocks.add(art_text)
+                text_blocks.append(art_text)
+        if status_message is not None:
+            _collect_evidence_from_parts(status_message.get("parts"), evidence, seen_evidence)
+            msg_text = _extract_prose_from_parts(status_message)
+            if outcome == "needs_input" and msg_text:
+                question = msg_text
+            if msg_text and msg_text not in seen_blocks:
+                seen_blocks.add(msg_text)
+                text_blocks.append(msg_text)
+        summary = "\n\n".join(text_blocks).strip()
+
+    if secret_to_scrub and secret_to_scrub.strip():
+        needle = secret_to_scrub.strip()
+        summary = summary.replace(needle, "[REDACTED]")
+        evidence = [item.replace(needle, "[REDACTED]") for item in evidence]
+        if question:
+            question = question.replace(needle, "[REDACTED]")
+
+    report, summary_preview, final_question = _build_bounded_report(
+        outcome=outcome,
+        context_id=request_id,
+        summary=summary,
+        evidence=evidence,
+        question=question,
+    )
+    return report, outcome, summary_preview, final_question
+
+
+def _extract_event_envelope(event: Any) -> tuple[str, str, str, str, str, dict[str, Any]]:
+    """Parse an A2A StreamResponse or Task into (kind, task_id, context_id, state, status_text, inner).
+
+    ``kind`` is ``"task"``, ``"statusUpdate"``, or ``"artifactUpdate"``.
+    """
+    if not isinstance(event, dict):
+        raise ValueError("Callback payload must be a JSON object.")
+
+    if isinstance(event.get("task"), dict):
+        task = event["task"]
+        status = task.get("status") if isinstance(task.get("status"), dict) else {}
+        task_id = str(task.get("id") or "").strip()
+        context_id = str(task.get("contextId") or "").strip()
+        state = hermes_bridge.normalize_state(status.get("state"))
+        status_text = hermes_bridge.extract_text(status.get("message") or {})
+        return "task", task_id, context_id, state, status_text, task
+
+    if isinstance(event.get("statusUpdate"), dict):
+        upd = event["statusUpdate"]
+        status = upd.get("status") if isinstance(upd.get("status"), dict) else {}
+        task_id = str(upd.get("taskId") or upd.get("id") or "").strip()
+        context_id = str(upd.get("contextId") or "").strip()
+        state = hermes_bridge.normalize_state(status.get("state"))
+        status_text = hermes_bridge.extract_text(status.get("message") or {})
+        return "statusUpdate", task_id, context_id, state, status_text, upd
+
+    if isinstance(event.get("artifactUpdate"), dict):
+        upd = event["artifactUpdate"]
+        task_id = str(upd.get("taskId") or upd.get("id") or "").strip()
+        context_id = str(upd.get("contextId") or "").strip()
+        art_text = hermes_bridge.extract_text(upd.get("artifact") or {})
+        return "artifactUpdate", task_id, context_id, hermes_bridge.STATE_WORKING, art_text, upd
+
+    if isinstance(event.get("status"), dict) and (event.get("id") or event.get("contextId")):
+        status = event["status"]
+        task_id = str(event.get("id") or "").strip()
+        context_id = str(event.get("contextId") or "").strip()
+        state = hermes_bridge.normalize_state(status.get("state"))
+        status_text = hermes_bridge.extract_text(status.get("message") or {})
+        return "task", task_id, context_id, state, status_text, event
+
+    raise ValueError("Unrecognized A2A callback payload.")
 
 
 class Ledger:
@@ -131,6 +464,20 @@ class Ledger:
         with self.open() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(_SCHEMA)
+            existing_cols = {
+                row["name"] for row in db.execute("PRAGMA table_info(requests)").fetchall()
+            }
+            for col_name, col_def in _MIGRATION_COLUMNS:
+                if col_name not in existing_cols:
+                    db.execute(f"ALTER TABLE requests ADD COLUMN {col_name} {col_def}")
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_requests_remote_ctx "
+                "ON requests (remote_context_id, updated_at DESC)"
+            )
+            db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_requests_task_id "
+                "ON requests (task_id, updated_at DESC)"
+            )
         self.expire()
 
     @contextmanager
@@ -165,18 +512,21 @@ class Ledger:
         task: str,
         follow_up_to: str,
         retry_id: str,
-    ) -> tuple[str, str]:
+    ) -> tuple[str, str, str, str, str]:
+        """Prepare a delegation row and return (request_id, remote_context_id, parent_task_id, push_token, task_text)."""
         if not isinstance(origin_profile, str) or not origin_profile.strip():
             raise ValueError("Missing origin profile.")
         with self.open() as db:
             db.execute("BEGIN IMMEDIATE")
             now = time.time()
             now_int = int(now)
+            remote_context_id = ""
+            parent_task_id = ""
             if retry_id or follow_up_to:
                 row = db.execute(
                     """SELECT * FROM requests
-                       WHERE id=? AND origin_profile=? AND agent=? AND origin=? AND session=?""",
-                    (retry_id or follow_up_to, origin_profile, agent, origin, session),
+                       WHERE id=? AND origin_profile=? AND agent=? AND session=?""",
+                    (retry_id or follow_up_to, origin_profile, agent, session),
                 ).fetchone()
                 if retry_id:
                     if (
@@ -184,30 +534,40 @@ class Ledger:
                         or follow_up_to
                         or not row
                         or row["delivery_status"] != "uncertain"
-                        or row["callback"] != callback
                         or row["expires"] <= now
                         or not row["request"]
                     ):
                         raise ValueError(
                             "Retry an unexpired uncertain request from this chat without changing it."
                         )
-                    return retry_id, row["request"]
+                    return (
+                        retry_id,
+                        row["remote_context_id"] or retry_id,
+                        "",
+                        row["push_token"] or "",
+                        row["request"],
+                    )
                 if not row or row["delivery_status"] != "delivered":
                     raise ValueError("Follow up on a delivered request from this chat.")
-            if not isinstance(task, str) or not task.strip() or len(task.encode("utf-8")) > 8192:
-                raise ValueError("Supply a nonempty task up to 8192 UTF-8 bytes.")
-            body = {"task": task}
-            if follow_up_to:
-                body["follow_up_to"] = follow_up_to
+                remote_context_id = row["remote_context_id"] or row["id"]
+                if row["report_outcome"] == "needs_input" and row["task_id"]:
+                    parent_task_id = row["task_id"]
+
+            if not isinstance(task, str) or not task.strip() or len(task.encode("utf-8")) > 16384:
+                raise ValueError("Supply a nonempty task up to 16384 UTF-8 bytes.")
+
             key = str(uuid4())
-            message = json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+            if not remote_context_id:
+                remote_context_id = key
+            push_token = py_secrets.token_urlsafe(32)
             task_preview = _preview(task, 200)
             db.execute(
                 """INSERT INTO requests (
                        id, origin_profile, agent, origin, session, callback, request,
                        delivery_status, report_outcome, parent_id, superseded_by,
-                       created_at, updated_at, expires, task_preview
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, 'uncertain', NULL, ?, NULL, ?, ?, ?, ?)""",
+                       created_at, updated_at, expires, task_preview,
+                       remote_context_id, push_token, push_registered
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, 'uncertain', NULL, ?, NULL, ?, ?, ?, ?, ?, ?, 0)""",
                 (
                     key,
                     origin_profile,
@@ -215,33 +575,71 @@ class Ledger:
                     origin,
                     session,
                     callback,
-                    message,
+                    task,
                     follow_up_to or None,
                     now_int,
                     now_int,
                     now_int + LIFETIME,
                     task_preview,
+                    remote_context_id,
+                    push_token,
                 ),
             )
             if follow_up_to:
                 db.execute(
                     """UPDATE requests
                        SET superseded_by=?, updated_at=?
-                       WHERE id=? AND origin_profile=? AND agent=? AND origin=? AND session=?""",
-                    (key, now_int, follow_up_to, origin_profile, agent, origin, session),
+                       WHERE id=? AND origin_profile=? AND agent=? AND session=?""",
+                    (key, now_int, follow_up_to, origin_profile, agent, session),
                 )
-            return key, message
+            return key, remote_context_id, parent_task_id, push_token, task
 
-    def sent(self, key: str, status: str, task_id: str | None = None) -> str:
+    def sent(
+        self,
+        key: str,
+        status: str,
+        task_id: str | None = None,
+        *,
+        remote_context_id: str | None = None,
+        rpc_url: str | None = None,
+        tenant: str | None = None,
+        push_registered: bool = False,
+        delivery_mode: str | None = None,
+        poll_state: str | None = None,
+        protocol_version: str | None = None,
+    ) -> str:
         now_int = int(time.time())
         with self.open() as db:
             db.execute("BEGIN IMMEDIATE")
             if status != "uncertain":
                 cur = db.execute(
                     """UPDATE requests
-                       SET delivery_status=?, task_id=?, request=NULL, updated_at=?
-                       WHERE id=? AND delivery_status='uncertain'""",
-                    (status, task_id, now_int, key),
+                       SET delivery_status=?,
+                           task_id=COALESCE(?, task_id),
+                           remote_context_id=COALESCE(?, remote_context_id),
+                           rpc_url=COALESCE(?, rpc_url),
+                           tenant=COALESCE(?, tenant),
+                           push_registered=CASE WHEN ? THEN 1 ELSE push_registered END,
+                           delivery_mode=COALESCE(?, delivery_mode),
+                           poll_state=COALESCE(?, poll_state),
+                           protocol_version=COALESCE(?, protocol_version),
+                           request=CASE WHEN ? IN ('accepted', 'rejected') THEN NULL ELSE request END,
+                           updated_at=?
+                       WHERE id=? AND delivery_status IN ('uncertain', 'accepted')""",
+                    (
+                        status,
+                        task_id,
+                        remote_context_id,
+                        rpc_url,
+                        tenant,
+                        1 if push_registered else 0,
+                        delivery_mode,
+                        poll_state,
+                        protocol_version,
+                        status,
+                        now_int,
+                        key,
+                    ),
                 )
                 if status == "rejected" and cur.rowcount > 0:
                     db.execute(
@@ -250,60 +648,95 @@ class Ledger:
                            WHERE superseded_by=?""",
                         (now_int, key),
                     )
-            # A callback may have committed before the acknowledgement reached us.
             row = db.execute("SELECT delivery_status FROM requests WHERE id=?", (key,)).fetchone()
             if row is None:
                 raise KeyError(key)
             current = row[0]
             return "accepted" if current in ("pending", "delivered", "undeliverable") else current
 
-    def receive(self, signature: str, body: bytes, secrets: dict[str, str]) -> str | None:
-        try:
-            event = json.loads(body.decode("utf-8"))
-            key = event["task"]["contextId"]
-            if not isinstance(key, str):
-                raise ValueError()
-        except (KeyError, TypeError, ValueError, RecursionError, UnicodeDecodeError):
-            raise Refusal(400) from None
+    def update_progress(self, key: str, status_text: str) -> None:
+        cleaned = _preview(status_text, 240)
+        if not cleaned:
+            return
+        now_int = int(time.time())
+        with self.open() as db:
+            db.execute(
+                """UPDATE requests
+                   SET status_text=?, updated_at=?
+                   WHERE id=? AND delivery_status IN ('accepted', 'uncertain')""",
+                (cleaned, now_int, key),
+            )
+
+    def record_poll_tick(
+        self,
+        key: str,
+        *,
+        status_text: str | None = None,
+        poll_state: str | None = None,
+        poll_error: str | None = None,
+        clear_error: bool = False,
+    ) -> int:
+        now_int = int(time.time())
+        cleaned_status = _preview(status_text, 240) if status_text else None
+        cleaned_error = _preview(poll_error, 200) if poll_error else None
+        with self.open() as db:
+            db.execute(
+                """UPDATE requests
+                   SET last_checked_at=?,
+                       status_text=COALESCE(?, status_text),
+                       poll_state=COALESCE(?, poll_state),
+                       poll_error=CASE
+                           WHEN ? THEN NULL
+                           WHEN ? IS NOT NULL THEN ?
+                           ELSE poll_error
+                       END,
+                       updated_at=?
+                   WHERE id=? AND delivery_status IN ('accepted', 'uncertain')""",
+                (
+                    now_int,
+                    cleaned_status,
+                    poll_state,
+                    1 if clear_error else 0,
+                    cleaned_error,
+                    cleaned_error,
+                    now_int,
+                    key,
+                ),
+            )
+        return now_int
+
+    def record_result(
+        self,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        task_id: str | None = None,
+        remote_context_id: str | None = None,
+        secret_to_scrub: str | None = None,
+    ) -> bool:
+        """Idempotently commit a terminal or needs_input A2A payload into the ledger."""
+        report, outcome, summary_preview, question = project_a2a_result(
+            payload, key, secret_to_scrub=secret_to_scrub
+        )
+        now_int = int(time.time())
         with self.open() as db:
             db.execute("BEGIN IMMEDIATE")
-            now = time.time()
-            row = db.execute(
-                "SELECT * FROM requests WHERE id=? AND expires>?",
-                (key, now),
-            ).fetchone()
-            secret = secrets.get(row["agent"]) if row else None
-            if (
-                not secret
-                or not isinstance(signature, str)
-                or not hmac.compare_digest(
-                    signature,
-                    "sha256=" + hmac.digest(secret.encode("utf-8"), body, "sha256").hex(),
-                )
-            ):
-                raise Refusal(401)
-            try:
-                _, task_id, report, outcome, summary_preview, question = parse_report(event)
-            except (KeyError, TypeError, ValueError, RecursionError):
-                raise Refusal(400) from None
-            if secret in report:
-                raise Refusal(400)
-            # Until the acknowledgement arrives the only predictable task ID
-            # is the request UUID. Other peers must retry after acknowledgement.
-            if task_id != (row["task_id"] or key):
-                raise Refusal(409 if row["task_id"] else 503)
+            row = db.execute("SELECT * FROM requests WHERE id=?", (key,)).fetchone()
+            if row is None:
+                return False
             if row["report_hash"] is not None:
-                if digest(report) != row["report_hash"]:
-                    raise Refusal(409)
-                return None
+                return False
             if row["delivery_status"] not in ("accepted", "uncertain"):
-                raise Refusal(409)
-            now_int = int(now)
+                return False
             db.execute(
                 """UPDATE requests
                    SET report=?, report_hash=?, report_outcome=?,
                        summary_preview=?, question=?, delivery_status='pending',
-                       request=NULL, task_id=?, updated_at=?
+                       poll_state='stopped', poll_error=NULL,
+                       request=NULL, artifacts_json=NULL,
+                       task_id=COALESCE(?, task_id),
+                       remote_context_id=COALESCE(?, remote_context_id),
+                       updated_at=?
                    WHERE id=?""",
                 (
                     report,
@@ -312,11 +745,230 @@ class Ledger:
                     summary_preview,
                     question,
                     task_id,
+                    remote_context_id,
                     now_int,
                     key,
                 ),
             )
-            return key
+            return True
+
+    def record_failure(self, key: str, message: str) -> bool:
+        """Record a transport/background failure as a failed report so the chat is notified."""
+        return self.record_result(
+            key,
+            {
+                "id": key,
+                "contextId": key,
+                "status": {
+                    "state": hermes_bridge.STATE_FAILED,
+                    "message": hermes_bridge.text_message(hermes_bridge.ROLE_AGENT, message),
+                },
+            },
+        )
+
+    def receive(
+        self,
+        body: bytes,
+        *,
+        token: str = "",
+        signature: str = "",
+        secrets: dict[str, str] | None = None,
+    ) -> tuple[str, str | None]:
+        """Authenticate and process an inbound A2A push notification webhook."""
+        try:
+            event = json.loads(body.decode("utf-8"))
+            kind, task_id, context_id, state, status_text, _inner = _extract_event_envelope(event)
+        except (KeyError, TypeError, ValueError, RecursionError, UnicodeDecodeError):
+            raise Refusal(400) from None
+
+        if not task_id and not context_id:
+            raise Refusal(400)
+
+        secrets_map = secrets or {}
+        with self.open() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            row = None
+            if task_id:
+                row = db.execute(
+                    """SELECT * FROM requests
+                       WHERE task_id=? AND expires>?
+                       ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+                    (task_id, now),
+                ).fetchone()
+            if row is None and context_id:
+                row = db.execute(
+                    """SELECT * FROM requests
+                       WHERE (id=? OR remote_context_id=?) AND expires>?
+                       ORDER BY
+                         CASE WHEN delivery_status IN ('accepted', 'uncertain') THEN 0 ELSE 1 END,
+                         created_at DESC, rowid DESC
+                       LIMIT 1""",
+                    (context_id, context_id, now),
+                ).fetchone()
+            if row is None and task_id:
+                row = db.execute(
+                    "SELECT * FROM requests WHERE id=? AND expires>?",
+                    (task_id, now),
+                ).fetchone()
+
+            if row is None:
+                raise Refusal(401)
+
+            # Authenticate via standard A2A X-A2A-Notification-Token OR Hermes HMAC X-A2A-Signature.
+            authed = False
+            stored_token = row["push_token"] or ""
+            if token and stored_token and hmac.compare_digest(token, stored_token):
+                authed = True
+            secret = secrets_map.get(row["agent"])
+            if (
+                not authed
+                and signature
+                and secret
+                and _SIG_RE.fullmatch(signature)
+                and hmac.compare_digest(
+                    signature,
+                    "sha256=" + hmac.digest(secret.encode("utf-8"), body, "sha256").hex(),
+                )
+            ):
+                authed = True
+            if not authed:
+                raise Refusal(401)
+
+            if row["task_id"] and task_id and task_id != row["task_id"]:
+                raise Refusal(409)
+
+            if kind == "artifactUpdate" or state in hermes_bridge.ACTIVE_STATES:
+                if row["delivery_status"] in ("accepted", "uncertain"):
+                    cleaned = _preview(status_text, 240)
+                    merged_artifacts = row["artifacts_json"]
+                    if kind == "artifactUpdate" and isinstance(_inner, dict):
+                        merged_artifacts = _merge_stored_artifact(
+                            merged_artifacts,
+                            _inner.get("artifact"),
+                            append=bool(_inner.get("append")),
+                        )
+                    db.execute(
+                        """UPDATE requests
+                           SET status_text=COALESCE(NULLIF(?, ''), status_text),
+                               artifacts_json=?,
+                               task_id=COALESCE(task_id, NULLIF(?, '')),
+                               updated_at=?
+                           WHERE id=?""",
+                        (cleaned, merged_artifacts, task_id, int(now), row["id"]),
+                    )
+                return "progress", None
+
+            if state not in hermes_bridge.DELIVERABLE_STATES:
+                raise Refusal(400)
+
+            event_with_artifacts = _attach_stored_artifacts(event, row["artifacts_json"])
+            try:
+                report, outcome, summary_preview, question = project_a2a_result(
+                    event_with_artifacts,
+                    row["id"],
+                    secret_to_scrub=secret,
+                )
+            except (KeyError, TypeError, ValueError, RecursionError):
+                raise Refusal(400) from None
+
+            if row["report_hash"] is not None:
+                if digest(report) != row["report_hash"]:
+                    raise Refusal(409)
+                return "duplicate", None
+            if row["delivery_status"] not in ("accepted", "uncertain"):
+                raise Refusal(409)
+
+            now_int = int(now)
+            db.execute(
+                """UPDATE requests
+                   SET report=?, report_hash=?, report_outcome=?,
+                       summary_preview=?, question=?, delivery_status='pending',
+                       poll_state='stopped', poll_error=NULL,
+                       request=NULL, artifacts_json=NULL,
+                       task_id=COALESCE(task_id, NULLIF(?, '')),
+                       remote_context_id=COALESCE(NULLIF(?, ''), remote_context_id),
+                       updated_at=?
+                   WHERE id=?""",
+                (
+                    report,
+                    digest(report),
+                    outcome,
+                    summary_preview,
+                    question,
+                    task_id,
+                    context_id,
+                    now_int,
+                    row["id"],
+                ),
+            )
+            return "accepted", row["id"]
+
+    def cancel(
+        self,
+        request_id: str,
+        *,
+        origin_profile: str | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Mark an active delegation as canceled and return its metadata for peer cancellation."""
+        now_int = int(time.time())
+        with self.open() as db:
+            db.execute("BEGIN IMMEDIATE")
+            clauses = ["id=?"]
+            params: list[Any] = [request_id]
+            if origin_profile is not None:
+                clauses.append("origin_profile=?")
+                params.append(origin_profile)
+            if session_id is not None:
+                clauses.append("session=?")
+                params.append(session_id)
+            row = db.execute(
+                f"SELECT * FROM requests WHERE {' AND '.join(clauses)}",
+                params,
+            ).fetchone()
+            if row is None:
+                return None
+            if row["delivery_status"] not in ("accepted", "uncertain"):
+                return None
+            db.execute(
+                """UPDATE requests
+                   SET delivery_status='canceled', poll_state='stopped',
+                       request=NULL, artifacts_json=NULL, updated_at=?
+                   WHERE id=?""",
+                (now_int, request_id),
+            )
+            db.execute(
+                """UPDATE requests
+                   SET superseded_by=NULL, updated_at=?
+                   WHERE superseded_by=?""",
+                (now_int, request_id),
+            )
+            return dict(row)
+
+    def get_request(self, request_id: str) -> dict[str, Any] | None:
+        with self.open() as db:
+            row = db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def pollable(self) -> list[dict[str, Any]]:
+        now = time.time()
+        with self.open() as db:
+            rows = db.execute(
+                """SELECT id, agent, task_id, remote_context_id, rpc_url, tenant,
+                          push_registered, delivery_mode, poll_state, expires
+                   FROM requests
+                   WHERE delivery_status='accepted'
+                     AND (poll_state IS NULL OR poll_state='active')
+                     AND task_id IS NOT NULL
+                     AND task_id != ''
+                     AND rpc_url IS NOT NULL
+                     AND rpc_url != ''
+                     AND expires>?
+                   ORDER BY rowid""",
+                (now,),
+            ).fetchall()
+            return [dict(row) for row in rows]
 
     def pending(self, request_id: str | None = None):
         with self.open() as db:
@@ -351,7 +1003,7 @@ class Ledger:
         agent: str | None = None,
         active_only: bool = False,
         limit: int = 100,
-    ) -> list[dict]:
+    ) -> list[dict[str, Any]]:
         self.expire()
         bounded_limit = max(1, min(int(limit), 500))
         clauses: list[str] = []
@@ -394,7 +1046,8 @@ class Ledger:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         query = f"""SELECT id, origin_profile, agent, session, delivery_status,
                            report_outcome, superseded_by, created_at, updated_at,
-                           expires, task_preview, summary_preview, question
+                           expires, task_preview, summary_preview, question, status_text,
+                           delivery_mode, poll_state, last_checked_at, poll_error, task_id
                     FROM requests
                     {where}
                     ORDER BY updated_at DESC, created_at DESC, rowid DESC
@@ -417,6 +1070,16 @@ class Ledger:
                 "task_preview": row["task_preview"],
                 "summary_preview": row["summary_preview"],
                 "question": row["question"],
+                "status_text": row["status_text"],
+                "delivery_mode": row["delivery_mode"],
+                "poll_state": row["poll_state"],
+                "last_checked_at": row["last_checked_at"],
+                "poll_error": row["poll_error"],
+                "can_check": bool(
+                    row["delivery_status"] == "accepted"
+                    and row["task_id"]
+                    and row["delivery_mode"] != "sync"
+                ),
             }
             for row in rows
         ]

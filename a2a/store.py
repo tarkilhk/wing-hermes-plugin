@@ -1,9 +1,11 @@
 """Host-scoped A2A configuration, secrets, profile discovery, and Agent Card store.
 
-Shared secrets are stored strictly in the default profile's ``.env`` under a
-deterministic ``<AGENT>_A2A_BEARER`` variable derived from the agent name.
-No ``${VAR}`` placeholder or untrusted Agent Card text is ever written into
-``config.yaml``.
+Unifies Wing Companion's Remote Agents metadata (``plugins.entries.wing.settings.a2a``)
+with Hermes's native A2A peer registry (``a2a_agents`` in ``config.yaml``).
+Raw bearer tokens are stored strictly in the default profile's ``.env`` under a
+deterministic ``<AGENT>_A2A_BEARER`` variable derived from the validated agent name.
+Untrusted Agent Card text and user-supplied ``${VAR}`` placeholders are never written
+into ``config.yaml``.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ from datetime import datetime, timezone
 from io import StringIO
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 try:
     from ruamel.yaml import YAML as _RuamelYAML
@@ -55,16 +57,18 @@ def _yaml_error_types() -> tuple[type[BaseException], ...]:
 
 PLUGIN = "wing"
 A2A_SETTINGS = f"plugins.entries.{PLUGIN}.settings.a2a"
+A2A_AGENTS_KEY = "a2a_agents"
 A2A_TOOLSET = "wing_a2a"
+DEFAULT_TIMEOUT = 300
 
 _SAFE_NAME_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}")
 _ORIGIN_RE = re.compile(r"https?://(?:[A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\])(?::\d+)?")
-_TUNNEL_HOST_RE = re.compile(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
-_TOKEN_RE = re.compile(r"[a-zA-Z0-9._~+/-]+=*")
 _ENV_KEY_RE = re.compile(r"[A-Z_][A-Z0-9_]*")
+_ENV_REF_RE = re.compile(r"\$\{([A-Z_][A-Z0-9_]*)\}")
 _SHAPE_RE = re.compile(r"[a-z0-9_-]{1,32}")
 _COLOR_RE = re.compile(r"[a-z0-9_#-]{1,32}")
 _HASH_RE = re.compile(r"[0-9a-f]{64}")
+_FORBIDDEN_TOKEN_CHARS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 
 _PROCESS_LOCK = threading.Lock()
 
@@ -195,19 +199,46 @@ def validate_agent_name(name: str) -> str:
 
 
 def env_var_for_agent(agent: str) -> str:
-    """Derive the deterministic .env variable name for an agent's shared bearer secret."""
+    """Derive the deterministic .env variable name for an agent's bearer token."""
     name = validate_agent_name(agent)
     slug = re.sub(r"[.-]", "_", name.upper())
     return ("_" if slug[0].isdigit() else "") + slug + "_A2A_BEARER"
 
 
+def validate_agent_url(value: str) -> str:
+    """Validate an A2A agent base URL (http/https, optional path, no userinfo/query/fragment)."""
+    message = "Enter a valid HTTP or HTTPS agent URL without credentials, query, or fragment."
+    if not isinstance(value, str):
+        raise ValueError(message)
+    cleaned = value.strip().rstrip("/")
+    if not cleaned or not cleaned.isprintable() or re.search(r"[\s\\#\?\x00-\x1f]", cleaned):
+        raise ValueError(message)
+    if "${" in cleaned:
+        raise ValueError(message)
+    try:
+        url = urlsplit(cleaned)
+        port = url.port
+    except ValueError:
+        raise ValueError(message) from None
+    if (
+        url.scheme.lower() not in ("http", "https")
+        or not url.hostname
+        or port == 0
+        or url.username is not None
+        or url.password is not None
+        or url.query
+        or url.fragment
+        or url.netloc.endswith(":")
+    ):
+        raise ValueError(message)
+    return urlunsplit((url.scheme.lower(), url.netloc, url.path.rstrip("/"), "", ""))
+
+
 def validate_origin(value: str, *, agent: bool = False) -> str:
-    """Validate a callback base URL or A2A agent origin without path, query, or fragment."""
-    message = (
-        "Use HTTPS or a local HTTP tunnel for the agent URL."
-        if agent
-        else "Enter an HTTP or HTTPS callback base URL without a path or trailing slash."
-    )
+    """Validate a callback base URL (origin only) or an A2A agent URL (path allowed)."""
+    if agent:
+        return validate_agent_url(value)
+    message = "Enter an HTTP or HTTPS callback base URL without a path or trailing slash."
     if not isinstance(value, str) or not _ORIGIN_RE.fullmatch(value):
         raise ValueError(message)
     try:
@@ -217,29 +248,18 @@ def validate_origin(value: str, *, agent: bool = False) -> str:
         raise ValueError(message) from None
     if port == 0:
         raise ValueError(message)
-    if agent and not (
-        url.scheme == "https"
-        or url.hostname in ("localhost", "127.0.0.1", "::1")
-        or (
-            port is not None
-            and url.hostname is not None
-            and _TUNNEL_HOST_RE.fullmatch(url.hostname) is not None
-        )
-    ):
-        raise ValueError(message)
     return value
 
 
 def validate_token(token: str) -> str:
-    """Validate a shared bearer secret."""
+    """Validate a bearer token (non-empty, bounded, no whitespace or control characters)."""
     if (
         not isinstance(token, str)
-        or not (16 <= len(token) <= 512)
-        or not _TOKEN_RE.fullmatch(token)
+        or not (1 <= len(token) <= 512)
+        or _FORBIDDEN_TOKEN_CHARS_RE.search(token)
+        or "${" in token
     ):
-        raise ValueError(
-            "Use 16–512 letters, digits or . _ ~ + / - with optional trailing = padding."
-        )
+        raise ValueError("Enter a valid bearer token (1–512 characters without whitespace).")
     return token
 
 
@@ -516,18 +536,61 @@ def _patch_config_fallback(
     _atomic_write_text(config_path, serialized, mode=0o600)
 
 
+def _validate_changes_env_safety(
+    changes: dict[str, Any],
+    *,
+    preserved_auth_refs: dict[str, str] | None = None,
+) -> None:
+    """Allow only server-derived ``${<AGENT>_A2A_BEARER}`` or pre-existing native env refs
+    inside ``a2a_agents.<name>.auth.token``; reject all other ``${...}`` placeholders."""
+    preserved = preserved_auth_refs or {}
+    for key, value in changes.items():
+        if key == A2A_AGENTS_KEY and isinstance(value, dict):
+            for agent_name, entry in value.items():
+                if not isinstance(agent_name, str) or contains_env_placeholder(agent_name):
+                    raise StoreError("Configuration must not contain expandable secret references.")
+                if not isinstance(entry, dict):
+                    continue
+                expected_ref = "${" + env_var_for_agent(agent_name) + "}"
+                preserved_ref = preserved.get(agent_name)
+                for field, field_val in entry.items():
+                    if field == "auth" and isinstance(field_val, dict):
+                        for auth_k, auth_v in field_val.items():
+                            if auth_k == "token" and (
+                                auth_v == expected_ref
+                                or (
+                                    isinstance(preserved_ref, str)
+                                    and auth_v == preserved_ref
+                                    and _ENV_REF_RE.fullmatch(auth_v) is not None
+                                )
+                            ):
+                                continue
+                            if contains_env_placeholder(auth_k) or contains_env_placeholder(auth_v):
+                                raise StoreError(
+                                    "Configuration must not contain expandable secret references."
+                                )
+                    elif contains_env_placeholder(field) or contains_env_placeholder(field_val):
+                        raise StoreError(
+                            "Configuration must not contain expandable secret references."
+                        )
+        elif contains_env_placeholder(key) or contains_env_placeholder(value):
+            raise StoreError("Configuration must not contain expandable secret references.")
+
+
 def persist_config_and_secrets(
     store_handle: Any,
     expected_version: Any,
     changes: dict[str, Any],
     env_writes: dict[str, str],
     *,
+    env_removals: set[str] | None = None,
+    preserved_auth_refs: dict[str, str] | None = None,
     default_home: Path | None = None,
 ) -> None:
-    """Persist .env secret writes and config.yaml patches atomically with rollback on failure."""
+    """Persist .env secret writes/removals and config.yaml patches atomically with rollback."""
     home = (default_home or default_hermes_home()).expanduser()
-    if contains_env_placeholder(changes):
-        raise StoreError("Configuration must not contain expandable secret references.")
+    _validate_changes_env_safety(changes, preserved_auth_refs=preserved_auth_refs)
+    removals = set(env_removals or ()) - set(env_writes)
 
     use_hermes = store_handle is not None and _use_hermes_active_backend(home)
     originals: dict[str, str | None] = {}
@@ -539,17 +602,23 @@ def persist_config_and_secrets(
             for key in env_writes:
                 hermes.require_env_writable(key, "set")
                 hermes.validate_env_var_name_for_write(key)
+            for key in removals:
+                hermes.require_env_writable(key, "remove")
+                hermes.validate_env_var_name_for_write(key)
+            current_env = hermes.load_env()
             for key, value in env_writes.items():
-                originals[key] = hermes.load_env().get(key)
+                originals[key] = current_env.get(key)
                 hermes.save_env_value(key, value)
                 if hermes.load_env().get(key) != value:
                     raise ValueError("Credential write failed")
+            for key in removals:
+                originals[key] = current_env.get(key)
+                if originals[key] is not None:
+                    hermes.remove_env_value(key, only_if_stored=True)
             store_handle.patch_keys(set_keys=changes, expected_version=expected_version)
         except Exception as exc:
             try:
                 for key, original in originals.items():
-                    if hermes.load_env().get(key) != env_writes[key]:
-                        continue
                     if original is None:
                         hermes.remove_env_value(key, only_if_stored=True)
                     else:
@@ -565,7 +634,7 @@ def persist_config_and_secrets(
                     "Settings changed. Reload before saving."
                 ) from None
             raise StoreError(
-                "Hermes could not save the settings. Check the shared secret and profile permissions."
+                "Hermes could not save the settings. Check the bearer token and profile permissions."
             ) from None
         return
 
@@ -575,12 +644,14 @@ def persist_config_and_secrets(
         for key, value in env_writes.items():
             originals[key] = current_env.get(key)
             _write_env_file_value(env_path, key, value)
+        for key in removals:
+            originals[key] = current_env.get(key)
+            if originals[key] is not None:
+                _write_env_file_value(env_path, key, None)
         _patch_config_fallback(home, changes, expected_version)
     except Exception as exc:
         try:
             for key, original in originals.items():
-                if _parse_env_file(env_path).get(key) != env_writes[key]:
-                    continue
                 _write_env_file_value(env_path, key, original)
         except Exception:
             raise StoreError(
@@ -589,7 +660,7 @@ def persist_config_and_secrets(
         if isinstance(exc, ConfigVersionConflictError):
             raise
         raise StoreError(
-            "Hermes could not save the settings. Check the shared secret and profile permissions."
+            "Hermes could not save the settings. Check the bearer token and profile permissions."
         ) from None
 
 
@@ -603,33 +674,126 @@ def section(config: dict[str, Any], path: str) -> dict[str, Any]:
     return cursor
 
 
+def _resolve_peer_secret(
+    name: str,
+    native_entry: dict[str, Any] | None,
+    env_map: dict[str, str],
+) -> str | None:
+    """Resolve an agent's bearer token from native a2a_agents auth block or default's .env."""
+    if isinstance(native_entry, dict):
+        auth = native_entry.get("auth")
+        if not isinstance(auth, dict):
+            return None
+        if str(auth.get("type") or "").strip().lower() not in ("", "bearer"):
+            return None
+        raw_token = auth.get("token")
+        if not isinstance(raw_token, str) or not raw_token.strip():
+            return None
+        raw_token = raw_token.strip()
+        ref_match = _ENV_REF_RE.fullmatch(raw_token)
+        if ref_match:
+            resolved = env_map.get(ref_match.group(1))
+            return resolved.strip() if isinstance(resolved, str) and resolved.strip() else None
+        if "${" in raw_token:
+            return None
+        return raw_token
+    env_secret = env_map.get(env_var_for_agent(name))
+    if isinstance(env_secret, str) and env_secret.strip():
+        return env_secret.strip()
+    return None
+
+
+def build_native_a2a_agents(
+    stored_agents: list[dict[str, Any]],
+    *,
+    has_secret_map: dict[str, bool],
+    existing_native: dict[str, Any] | None = None,
+    cards: dict[str, dict[str, Any]] | None = None,
+    token_written: set[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build Hermes's native ``a2a_agents`` mapping for config.yaml."""
+    prev_native = existing_native if isinstance(existing_native, dict) else {}
+    card_map = cards if isinstance(cards, dict) else {}
+    written = token_written or set()
+    result: dict[str, dict[str, Any]] = {}
+    for row in stored_agents:
+        name = row["agent"]
+        url = row["url"]
+        prior = prev_native.get(name) if isinstance(prev_native.get(name), dict) else {}
+        entry: dict[str, Any] = {"url": url}
+        if has_secret_map.get(name):
+            prior_auth = prior.get("auth")
+            if (
+                name not in written
+                and isinstance(prior_auth, dict)
+                and isinstance(prior_auth.get("token"), str)
+                and prior_auth["token"].strip()
+            ):
+                entry["auth"] = dict(prior_auth)
+            else:
+                entry["auth"] = {
+                    "type": "bearer",
+                    "token": "${" + env_var_for_agent(name) + "}",
+                }
+        timeout = prior.get("timeout")
+        if isinstance(timeout, int) and timeout > 0:
+            entry["timeout"] = timeout
+        else:
+            entry["timeout"] = DEFAULT_TIMEOUT
+        capabilities = prior.get("capabilities")
+        if isinstance(capabilities, list) and capabilities:
+            entry["capabilities"] = list(capabilities)
+        else:
+            card_skills = (card_map.get(name) or {}).get("skills")
+            if isinstance(card_skills, list) and card_skills:
+                entry["capabilities"] = list(card_skills)
+        tenant = prior.get("tenant")
+        if isinstance(tenant, str) and tenant.strip():
+            entry["tenant"] = tenant.strip()
+        result[name] = entry
+    return result
+
+
 def parse_a2a_settings(config: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
-    """Extract and validate plugins.entries.wing.settings.a2a from raw config.yaml."""
+    """Extract and merge Hermes's ``a2a_agents`` and ``plugins.entries.wing.settings.a2a``."""
     settings = section(config, A2A_SETTINGS)
     base = settings.get("callback_base_url", "")
-    raw_agents = settings.get("agents", [])
-    if not isinstance(base, str) or not isinstance(raw_agents, list):
+    raw_wing_agents = settings.get("agents", [])
+    if not isinstance(base, str) or not isinstance(raw_wing_agents, list):
         raise StoreError("Invalid agent settings.")
-    if base or raw_agents:
+    if base:
         try:
             validate_origin(base, agent=False)
         except ValueError as exc:
             raise StoreError(str(exc)) from None
 
+    native_raw = config.get(A2A_AGENTS_KEY)
+    if native_raw is not None and not isinstance(native_raw, dict):
+        raise StoreError("Invalid a2a_agents settings.")
+    native_agents: dict[str, Any] = native_raw if isinstance(native_raw, dict) else {}
+
+    wing_by_name: dict[str, dict[str, Any]] = {}
+    ordered_names: list[str] = []
     seen_vars: set[str] = set()
-    parsed_agents: list[dict[str, Any]] = []
     allowed_stored_keys = {"agent", "url", "allowed_profiles", "appearance"}
-    for row in raw_agents:
+
+    for row in raw_wing_agents:
         if not isinstance(row, dict) or not set(row).issubset(allowed_stored_keys):
             raise StoreError("Invalid stored agent settings.")
         if "token" in row:
-            raise StoreError("Shared secrets must not be stored in config.yaml.")
-        if "agent" not in row or "url" not in row:
+            raise StoreError("Bearer tokens must not be stored in Wing plugin settings.")
+        if "agent" not in row:
             raise StoreError("Incomplete agent settings.")
         try:
             name = validate_agent_name(row["agent"])
             env_var = env_var_for_agent(name)
-            url = validate_origin(row["url"], agent=True)
+            native_entry = native_agents.get(name)
+            raw_url = row.get("url") or (
+                native_entry.get("url") if isinstance(native_entry, dict) else None
+            )
+            if not isinstance(raw_url, str) or not raw_url.strip():
+                raise ValueError("Incomplete agent settings.")
+            url = validate_agent_url(raw_url)
             allowed_profiles = validate_allowed_profiles(row.get("allowed_profiles"))
             appearance = validate_appearance(row.get("appearance"))
         except ValueError as exc:
@@ -637,14 +801,50 @@ def parse_a2a_settings(config: dict[str, Any]) -> tuple[str, list[dict[str, Any]
         if env_var in seen_vars:
             raise StoreError("Choose distinct agent names for separate secrets.")
         seen_vars.add(env_var)
-        parsed_agents.append(
-            {
-                "agent": name,
-                "url": url,
-                "allowed_profiles": allowed_profiles,
-                "appearance": appearance,
-            }
-        )
+        wing_by_name[name] = {
+            "agent": name,
+            "url": url,
+            "allowed_profiles": allowed_profiles,
+            "appearance": appearance,
+        }
+        ordered_names.append(name)
+
+    # Also surface any peers configured directly under Hermes's native `a2a_agents`.
+    for raw_name, native_entry in native_agents.items():
+        if raw_name in wing_by_name:
+            continue
+        if not isinstance(native_entry, dict):
+            continue
+        try:
+            name = validate_agent_name(raw_name)
+            env_var = env_var_for_agent(name)
+            url = validate_agent_url(str(native_entry.get("url") or ""))
+        except ValueError:
+            continue
+        if env_var in seen_vars:
+            continue
+        seen_vars.add(env_var)
+        wing_by_name[name] = {
+            "agent": name,
+            "url": url,
+            "allowed_profiles": ["default"],
+            "appearance": {},
+        }
+        ordered_names.append(name)
+
+    parsed_agents = []
+    for name in ordered_names:
+        row = wing_by_name[name]
+        native_entry = native_agents.get(name)
+        timeout = DEFAULT_TIMEOUT
+        tenant = ""
+        if isinstance(native_entry, dict):
+            if isinstance(native_entry.get("timeout"), int) and native_entry["timeout"] > 0:
+                timeout = native_entry["timeout"]
+            if isinstance(native_entry.get("tenant"), str):
+                tenant = native_entry["tenant"].strip()
+        parsed_agents.append({**row, "timeout": timeout, "tenant": tenant})
+
     return base, parsed_agents
 
 
@@ -675,21 +875,25 @@ def compute_revision(
 
 
 def load_runtime_config(default_home: Path | None = None) -> dict[str, Any]:
-    """Load the host A2A runtime config with bearer secrets resolved strictly from default's .env."""
+    """Load the host A2A runtime config with bearer tokens resolved from default's .env."""
     home = (default_home or default_hermes_home()).expanduser()
     with config_lock(home):
         _, _, raw_config = read_raw_config(home)
         base, rows = parse_a2a_settings(raw_config)
         env_map = load_default_env(home)
+    native_agents = raw_config.get(A2A_AGENTS_KEY)
+    native_map = native_agents if isinstance(native_agents, dict) else {}
     agents: dict[str, dict[str, Any]] = {}
     for row in rows:
         name = row["agent"]
-        secret = env_map.get(env_var_for_agent(name)) or None
+        secret = _resolve_peer_secret(name, native_map.get(name), env_map)
         agents[name] = {
             "agent": name,
             "url": row["url"],
             "allowed_profiles": list(row["allowed_profiles"]),
             "secret": secret,
+            "timeout": row.get("timeout", DEFAULT_TIMEOUT),
+            "tenant": row.get("tenant", ""),
         }
     return {"callback_base_url": base, "agents": agents}
 
@@ -717,6 +921,7 @@ def normalize_card(card: Any) -> dict[str, Any]:
     name = _clean_card_text(card.get("name"), 120)
     description = _clean_card_text(card.get("description"), 500)
     checked_at = _clean_card_text(card.get("checked_at"), 64)
+    protocol_version = _clean_card_text(card.get("protocol_version"), 16)
     raw_skills = card.get("skills")
 
     skills: list[str] = []
@@ -736,12 +941,23 @@ def normalize_card(card: Any) -> dict[str, Any]:
                 seen.add(candidate)
                 skills.append(candidate)
 
-    return {
+    result: dict[str, Any] = {
         "name": name,
         "description": description,
         "skills": skills,
         "checked_at": checked_at or _utc_now_iso(),
     }
+    if isinstance(card.get("push_notifications"), bool):
+        result["push_notifications"] = card["push_notifications"]
+    if isinstance(card.get("polling_supported"), bool):
+        result["polling_supported"] = card["polling_supported"]
+    if isinstance(card.get("streaming"), bool):
+        result["streaming"] = card["streaming"]
+    if isinstance(card.get("auth_required"), bool):
+        result["auth_required"] = card["auth_required"]
+    if protocol_version:
+        result["protocol_version"] = protocol_version
+    return result
 
 
 def _read_cards_unlocked(default_home: Path | None = None) -> dict[str, dict[str, Any]]:

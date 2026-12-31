@@ -22,6 +22,7 @@ FILES = (
     "a2a/broker.py",
     "a2a/delivery.py",
     "a2a/discovery.py",
+    "a2a/hermes_bridge.py",
     "a2a/ledger.py",
     "a2a/store.py",
     "a2a/tool.py",

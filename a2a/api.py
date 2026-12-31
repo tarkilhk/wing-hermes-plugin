@@ -54,7 +54,7 @@ broker_module = _import_sibling("broker", optional=True)
 
 router = APIRouter(prefix="/a2a/v1")
 
-_INPUT_AGENT_FIELDS = {"agent", "url", "token", "allowed_profiles", "appearance"}
+_INPUT_AGENT_FIELDS = {"agent", "url", "token", "clear_token", "allowed_profiles", "appearance"}
 _MAX_AVATAR_JSON_BYTES = 80 * 1024
 
 
@@ -82,10 +82,11 @@ def _receiver_status(default_home: Path) -> dict[str, Any]:
                 resp = call_broker(default_home, {"action": "status"}, timeout=1.0)
                 if isinstance(resp, dict):
                     ready = bool(resp.get("ready"))
+                    push_enabled = bool(resp.get("push_enabled"))
                     error = None if ready else (resp.get("listener_error") or resp.get("error"))
-                    return {"ready": ready, "error": error}
+                    return {"ready": ready, "push_enabled": push_enabled, "error": error}
             except Exception as exc:
-                return {"ready": False, "error": str(exc)}
+                return {"ready": False, "push_enabled": False, "error": str(exc)}
         for fn_name in ("receiver_status", "broker_status"):
             fn = getattr(broker_module, fn_name, None)
             if callable(fn):
@@ -95,10 +96,11 @@ def _receiver_status(default_home: Path) -> dict[str, Any]:
                     if isinstance(result, dict) and isinstance(result.get("ready"), bool):
                         return {
                             "ready": result["ready"],
+                            "push_enabled": bool(result.get("push_enabled")),
                             "error": result.get("error"),
                         }
                 except Exception as exc:
-                    return {"ready": False, "error": str(exc)}
+                    return {"ready": False, "push_enabled": False, "error": str(exc)}
 
     sock_path = store.broker_socket_path(default_home)
     try:
@@ -106,18 +108,24 @@ def _receiver_status(default_home: Path) -> dict[str, Any]:
     except OSError:
         return {
             "ready": False,
+            "push_enabled": False,
             "error": "Host broker is not running. Enable Wing Companion on the default profile.",
         }
     if not stat.S_ISSOCK(st.st_mode):
-        return {"ready": False, "error": "Host broker socket is unavailable."}
+        return {
+            "ready": False,
+            "push_enabled": False,
+            "error": "Host broker socket is unavailable.",
+        }
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(0.25)
             sock.connect(str(sock_path))
-        return {"ready": True, "error": None}
+        return {"ready": True, "push_enabled": False, "error": None}
     except OSError:
         return {
             "ready": False,
+            "push_enabled": False,
             "error": "Host broker is not responding. Restart the default profile gateway.",
         }
 
@@ -131,6 +139,8 @@ def _build_host_snapshot(default_home: Path) -> tuple[Any, Any, dict[str, Any], 
 
     env_map = store.load_default_env(default_home)
     cards = store.read_cards(default_home)
+    native_agents = raw_config.get(store.A2A_AGENTS_KEY)
+    native_map = native_agents if isinstance(native_agents, dict) else {}
 
     secrets_map: dict[str, str | None] = {}
     avatar_hashes: dict[str, str | None] = {}
@@ -139,7 +149,7 @@ def _build_host_snapshot(default_home: Path) -> tuple[Any, Any, dict[str, Any], 
 
     for row in rows:
         name = row["agent"]
-        secret = env_map.get(store.env_var_for_agent(name)) or None
+        secret = store._resolve_peer_secret(name, native_map.get(name), env_map)
         secrets_map[name] = secret
         disk_avatar_hash = avatars.avatar_hash_for(name, default_home)
         appearance = dict(row["appearance"])
@@ -248,10 +258,11 @@ def put_config(body: dict[str, Any]):
             "Settings changed. Reload before saving.",
         )
 
-        base = body.get("callback_base_url")
+        base = body.get("callback_base_url", "")
         rows = body.get("agents")
         _require(isinstance(base, str) and isinstance(rows, list), "Invalid agent settings.")
-        if base or rows:
+        base = base.strip()
+        if base:
             try:
                 store.validate_origin(base, agent=False)
             except ValueError as exc:
@@ -260,6 +271,9 @@ def put_config(body: dict[str, Any]):
         prev_by_name = {row["agent"]: row for row in previous["agents"]}
         seen_vars: set[str] = set()
         env_writes: dict[str, str] = {}
+        env_removals: set[str] = set()
+        token_written: set[str] = set()
+        has_secret_map: dict[str, bool] = {}
         stored_agents: list[dict[str, Any]] = []
         keep_names: set[str] = set()
 
@@ -270,11 +284,14 @@ def put_config(body: dict[str, Any]):
                 "Incomplete agent settings.",
             )
             token = row.get("token", "")
-            _require(isinstance(token, str), "Enter a valid shared secret.")
+            clear_token = row.get("clear_token", False)
+            _require(isinstance(token, str), "Enter a valid bearer token.")
+            _require(isinstance(clear_token, bool), "Invalid clear_token flag.")
+            token = token.strip()
             try:
                 name = store.validate_agent_name(row["agent"])
                 env_key = store.env_var_for_agent(name)
-                url = store.validate_origin(row["url"], agent=True)
+                url = store.validate_agent_url(row["url"])
                 allowed_profiles = store.validate_allowed_profiles(row.get("allowed_profiles"))
             except ValueError as exc:
                 raise HTTPException(409, str(exc)) from None
@@ -293,15 +310,19 @@ def put_config(body: dict[str, Any]):
                 except ValueError as exc:
                     raise HTTPException(409, str(exc)) from None
                 env_writes[env_key] = token
-            else:
-                _require(
-                    prev is not None and prev["has_secret"],
-                    "Enter a shared secret for each unconfigured agent.",
-                )
+                token_written.add(name)
+                has_secret_map[name] = True
+            elif clear_token:
+                env_removals.add(env_key)
+                has_secret_map[name] = False
+            elif prev is not None and prev["has_secret"]:
                 _require(
                     prev["url"] == url,
-                    "Enter a shared secret when changing an agent's URL.",
+                    "Enter a fresh bearer token (or clear the saved token) when changing an agent's URL.",
                 )
+                has_secret_map[name] = True
+            else:
+                has_secret_map[name] = False
 
             if "appearance" in row and row["appearance"] is not None:
                 try:
@@ -321,9 +342,24 @@ def put_config(body: dict[str, Any]):
 
             stored_agents.append(_stored_row(name, url, allowed_profiles, appearance))
 
+        removed_names = set(prev_by_name) - keep_names
+        for removed in removed_names:
+            removed_env_key = store.env_var_for_agent(removed)
+            if removed_env_key not in seen_vars and removed_env_key not in env_writes:
+                env_removals.add(removed_env_key)
+
+        cards = store.read_cards(default_home)
+        native_a2a = store.build_native_a2a_agents(
+            stored_agents,
+            has_secret_map=has_secret_map,
+            existing_native=raw_config.get(store.A2A_AGENTS_KEY),
+            cards=cards,
+            token_written=token_written,
+        )
         changes: dict[str, Any] = {
             f"{store.A2A_SETTINGS}.callback_base_url": base,
             f"{store.A2A_SETTINGS}.agents": stored_agents,
+            store.A2A_AGENTS_KEY: native_a2a,
         }
         if any("default" in row["allowed_profiles"] for row in stored_agents):
             try:
@@ -335,18 +371,31 @@ def put_config(body: dict[str, Any]):
             if store.A2A_TOOLSET not in cli:
                 changes["platform_toolsets.cli"] = [*cli, store.A2A_TOOLSET]
 
+        existing_native = raw_config.get(store.A2A_AGENTS_KEY)
+        preserved_auth_refs: dict[str, str] = {}
+        if isinstance(existing_native, dict):
+            for agent_name, entry in existing_native.items():
+                if not isinstance(entry, dict) or agent_name in token_written:
+                    continue
+                auth = entry.get("auth")
+                if isinstance(auth, dict) and isinstance(auth.get("token"), str):
+                    tok_ref = auth["token"].strip()
+                    if store._ENV_REF_RE.fullmatch(tok_ref):
+                        preserved_auth_refs[agent_name] = tok_ref
+
         try:
             store.persist_config_and_secrets(
                 store_handle,
                 cas_version,
                 changes,
                 env_writes,
+                env_removals=env_removals,
+                preserved_auth_refs=preserved_auth_refs,
                 default_home=default_home,
             )
         except store.StoreError as exc:
             raise HTTPException(exc.status_code, str(exc)) from None
 
-        removed_names = set(prev_by_name) - keep_names
         if removed_names:
             store.prune_cards_unlocked(keep_names, default_home=default_home)
             for removed in removed_names:
@@ -360,11 +409,13 @@ def put_config(body: dict[str, Any]):
 def _run_discovery(disc: Any, url: str, token: str) -> dict[str, Any]:
     discover_card = getattr(disc, "discover_card", None)
     if callable(discover_card):
-        params = list(inspect.signature(discover_card).parameters)
+        sig = inspect.signature(discover_card)
+        params = list(sig.parameters)
+        kwargs = {"probe_polling": True} if "probe_polling" in sig.parameters else {}
         if params and params[0] in {"client", "http_client", "session"}:
             origin = disc.agent_origin(url)
             with disc.client(token) as http_client:
-                result = discover_card(http_client, origin)
+                result = discover_card(http_client, origin, **kwargs)
         elif (
             len(params) >= 2
             and params[0] in {"url", "origin"}
@@ -375,13 +426,13 @@ def _run_discovery(disc: Any, url: str, token: str) -> dict[str, Any]:
                 "secret",
             }
         ):
-            result = discover_card(url, token)
+            result = discover_card(url, token, **kwargs)
         elif hasattr(disc, "agent_origin") and hasattr(disc, "client"):
             origin = disc.agent_origin(url)
             with disc.client(token) as http_client:
-                result = discover_card(http_client, origin)
+                result = discover_card(http_client, origin, **kwargs)
         else:
-            result = discover_card(url, token)
+            result = discover_card(url, token, **kwargs)
         if isinstance(result, dict):
             return result
         if isinstance(result, tuple):
@@ -404,26 +455,33 @@ def test_agent_connection(body: dict[str, Any]):
     name = body.get("agent")
     url = body.get("url")
     token = body.get("token", "")
-    _require(isinstance(token, str), "Enter a shared secret.")
+    _require(isinstance(token, str), "Enter a valid bearer token.")
+    token = token.strip()
     try:
         name = store.validate_agent_name(name)
-        url = store.validate_origin(url, agent=True)
+        url = store.validate_agent_url(url)
     except ValueError as exc:
         raise HTTPException(409, str(exc)) from None
 
     default_home = store.default_hermes_home()
     with store.config_lock(default_home):
-        _, _, _, host_view = _build_host_snapshot(default_home)
-        saved_match = any(row["agent"] == name and row["url"] == url for row in host_view["agents"])
-        if not token:
-            _require(saved_match, "Enter the shared secret to test a new address.")
-            token = store.load_default_env(default_home).get(store.env_var_for_agent(name), "")
-            _require(bool(token), "Enter a shared secret.")
+        _, _, raw_config, host_view = _build_host_snapshot(default_home)
+        saved_row = next(
+            (row for row in host_view["agents"] if row["agent"] == name and row["url"] == url),
+            None,
+        )
+        saved_match = saved_row is not None
+        if not token and saved_row is not None and saved_row["has_secret"]:
+            env_map = store.load_default_env(default_home)
+            native_map = raw_config.get(store.A2A_AGENTS_KEY)
+            native_entry = native_map.get(name) if isinstance(native_map, dict) else None
+            token = store._resolve_peer_secret(name, native_entry, env_map) or ""
 
-    try:
-        store.validate_token(token)
-    except ValueError as exc:
-        raise HTTPException(409, str(exc)) from None
+    if token:
+        try:
+            store.validate_token(token)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
 
     if discovery is None:
         discovery = _import_sibling("discovery", optional=True)
@@ -447,9 +505,19 @@ def test_agent_connection(body: dict[str, Any]):
         }
     if saved_match:
         card_summary = store.save_card(name, card_summary, default_home=default_home)
+
+    proto = card_summary.get("protocol_version") or "1.0"
+    push_ok = card_summary.get("push_notifications") is True
+    poll_ok = card_summary.get("polling_supported")
+    if push_ok:
+        mode_label = "Push supported"
+    elif poll_ok is False:
+        mode_label = "Sync only (no push or polling)"
+    else:
+        mode_label = "Polling mode"
     return {
         "ok": True,
-        "message": "Connected. A2A push supported. Callback not tested.",
+        "message": f"Connected (A2A {proto} · {mode_label}).",
         "card": card_summary,
     }
 
@@ -458,7 +526,7 @@ def _sanitize_request_row(row: Any) -> dict[str, Any]:
     mapping = dict(row) if not isinstance(row, dict) else dict(row)
     cleaned: dict[str, Any] = {}
     for key, value in mapping.items():
-        if key == "report_hash" or isinstance(value, (bytes, bytearray)):
+        if key in ("report_hash", "artifacts_json") or isinstance(value, (bytes, bytearray)):
             continue
         cleaned[key] = value
     return cleaned
@@ -605,6 +673,79 @@ def get_requests(
         "profile": active_profile,
         "requests": rows,
     }
+
+
+@router.post("/requests/{request_id}/cancel")
+def cancel_request(request_id: str):
+    global broker_module, ledger_module
+    cleaned_id = request_id.strip() if isinstance(request_id, str) else ""
+    if not cleaned_id or len(cleaned_id) > 128:
+        raise HTTPException(400, "Invalid request ID.")
+
+    default_home = store.default_hermes_home()
+    is_default = store.is_default_profile()
+    scoped_profile = None if is_default else store.active_profile_name()
+
+    if broker_module is None:
+        broker_module = _import_sibling("broker", optional=True)
+    if broker_module is not None and callable(getattr(broker_module, "call_broker", None)):
+        resp = broker_module.call_broker(
+            default_home,
+            {
+                "action": "cancel",
+                "request_id": cleaned_id,
+                "origin_profile": scoped_profile,
+            },
+            timeout=10.0,
+        )
+        if not resp.get("broker_unavailable"):
+            if "error" in resp:
+                raise HTTPException(409, str(resp["error"]))
+            return {"request_id": cleaned_id, "status": "canceled"}
+
+    if ledger_module is None:
+        ledger_module = _import_sibling("ledger", optional=True)
+    if ledger_module is None or not hasattr(ledger_module, "Ledger"):
+        raise HTTPException(503, "Remote agent ledger is unavailable.")
+    ledger = ledger_module.Ledger(store.a2a_data_dir(default_home))
+    canceled = ledger.cancel(cleaned_id, origin_profile=scoped_profile)
+    if canceled is None:
+        raise HTTPException(409, "Active delegation not found or already finished.")
+    return {"request_id": cleaned_id, "status": "canceled"}
+
+
+@router.post("/requests/{request_id}/check")
+def check_request(request_id: str, body: dict[str, Any] | None = None):
+    global broker_module
+    cleaned_id = request_id.strip() if isinstance(request_id, str) else ""
+    if not cleaned_id or len(cleaned_id) > 128:
+        raise HTTPException(400, "Invalid request ID.")
+    resume_polling = bool(body.get("resume_polling")) if isinstance(body, dict) else False
+
+    default_home = store.default_hermes_home()
+    is_default = store.is_default_profile()
+    scoped_profile = None if is_default else store.active_profile_name()
+
+    if broker_module is None:
+        broker_module = _import_sibling("broker", optional=True)
+    if broker_module is None or not callable(getattr(broker_module, "call_broker", None)):
+        raise HTTPException(503, "Remote agent host broker is unavailable.")
+
+    resp = broker_module.call_broker(
+        default_home,
+        {
+            "action": "check",
+            "request_id": cleaned_id,
+            "origin_profile": scoped_profile,
+            "resume_polling": resume_polling,
+        },
+        timeout=20.0,
+    )
+    if resp.get("broker_unavailable"):
+        raise HTTPException(503, str(resp.get("error") or "Host broker unavailable."))
+    if "error" in resp and "delivery_status" not in resp:
+        raise HTTPException(409, str(resp["error"]))
+    return resp
 
 
 @router.get("/agents/{agent}/avatar")

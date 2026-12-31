@@ -119,32 +119,53 @@ No credentials, headers, or prompts are stored.
 
 ## Asynchronous A2A remote agents
 
-Wing Companion 0.7.0+ includes an opt-in **Remote agents** module (`wing_a2a`
-toolset, `delegate_async` tool, and `wing:async` skill) for delegating
-long-running work to trusted external A2A v1.0 push agents and receiving signed
-reports back in the originating chat.
+Wing Companion includes an opt-in **Remote agents** module (`wing_a2a` toolset,
+`delegate_async` tool, and `wing:async` skill) that extends Hermes's built-in
+A2A v1.0 support (`plugins/platforms/a2a` and `a2a_agents`) with durable
+non-blocking asynchronous delegation, push/polling completion, and first-class
+Wing Android and Hermes Desktop UI.
 
-### Host broker and callback receiver
+### Unified peer registry, host broker, and async completion
 
+- Remote peers are unified with Hermes's native `a2a_agents` map in `default`'s
+  `config.yaml` (with Wing-specific `allowed_profiles` and `appearance` stored
+  under `plugins.entries.wing.settings.a2a`). Optional bearer tokens are stored
+  strictly in `default`'s `.env` under deterministic `<AGENT>_A2A_BEARER` keys
+  and referenced from `a2a_agents.<name>.auth.token` so Hermes's native
+  `a2a_call`/`a2a_orchestrate` and Wing's **Bots → Remote** share the same peer
+  list. Unauthenticated/loopback A2A peers are supported without a token.
 - A single supervised broker starts automatically when Wing Companion runs on
-  the **`default`** profile with a **Callback base URL** configured.
-- The broker listens on a local HTTP callback receiver (default
+  the **`default`** profile, exposing a `0600` local Unix socket
+  (`plugin-data/wing/a2a/broker.sock`, authenticated with `SO_PEERCRED`) for
+  cross-profile dispatch and an optional local HTTP push receiver (default
   `127.0.0.1:8644`, configurable via `HERMES_A2A_BIND` and `HERMES_A2A_PORT`)
-  accepting signed A2A push callbacks at `/a2a/notifications`, plus a `0600`
-  local Unix socket (`plugin-data/wing/a2a/broker.sock`) authenticated with
-  `SO_PEERCRED` for cross-profile dispatch from sibling profiles.
-- Signed callbacks are verified against the agent's stored shared secret and
-  delivered strictly back to the originating profile and session using
-  `hermes gateway attach --json`.
+  at `/a2a/notifications`.
+- **Standard A2A v1.0 (with v0.3 fallback):** Discovery fetches
+  `/.well-known/agent-card.json` (falling back to `/.well-known/agent.json`),
+  honors Hermes's JWKS Agent Card signature policy when configured, and
+  dispatches standard `SendMessage` (`returnImmediately: true`, with
+  `message/send` fallback).
+  - Push-capable peers receive `taskPushNotificationConfig` (`url` + per-task
+    `token`) when a **Callback base URL** is configured, authenticating
+    inbound webhooks via `X-A2A-Notification-Token` or Hermes's
+    `X-A2A-Signature` HMAC-SHA256.
+  - Peers without push support — or hosts without a **Callback base URL** —
+    complete automatically via durable `GetTask` (`tasks/get`) polling or
+    background execution for synchronous A2A servers (including stock Hermes
+    `plugins/platforms/a2a`).
+  - Completed `Task`/`Message` results (`artifacts` + `status.message.parts`)
+    are projected into Wing's bounded report envelope and delivered back to the
+    originating profile and session via `hermes gateway attach --json`.
 
 ### Tool contract and admission (`delegate_async`)
 
 - Calling `delegate_async` with no arguments lists the remote agents permitted
   for the current profile.
-- Calling `delegate_async(agent, task)` dispatches work under the remote
-  agent's normal permissions and returns immediately once accepted. Use
-  `follow_up_to` for a follow-up on a delivered request ID in the same chat, or
-  `retry_id` (omitting `task`) to retry an uncertain send identically.
+- Calling `delegate_async(agent, task)` dispatches work asynchronously and
+  returns immediately once accepted. Use `follow_up_to` on a delivered request
+  ID in the same chat to reuse the peer's A2A `contextId` (and `taskId` when
+  answering `TASK_STATE_INPUT_REQUIRED`), `retry_id` (omitting `task`) to retry
+  an uncertain send, or `cancel_id` to send A2A `CancelTask` and stop waiting.
 - Admission allows verified direct local gateway chats (including Wing Android
   and Hermes Desktop `gui` sessions) and rejects non-gateway contexts, cron
   runs, forks, delegated children, kanban tasks, and hosted group rooms before
@@ -154,13 +175,22 @@ reports back in the originating chat.
 
 All routes are authenticated by Hermes under `/api/plugins/wing/a2a/v1`:
 
-- `GET /a2a/v1/config` and `PUT /a2a/v1/config`: read or update host-level
-  Callback base URL, remote agent definitions (URL, appearance, per-profile
-  access lists), and write-only shared secret updates.
+- `GET /a2a/v1/config` and `PUT /a2a/v1/config`: read or update the optional
+  Callback base URL, unified remote agent definitions (`a2a_agents` + URL,
+  appearance, per-profile access lists), and write-only optional bearer token
+  updates (`token` / `clear_token`).
 - `POST /a2a/v1/agents/test`: fetch and validate a remote peer's A2A Agent Card
-  and push-notification support before saving.
+  and run a zero-cost `GetTask` capability probe (protocol version, push vs
+  polling vs sync-only support, skills) before saving.
 - `GET /a2a/v1/requests`: inspect active and recent asynchronous delegation
-  records across allowed profiles.
+  records (including `delivery_mode`, `poll_state`, `last_checked_at`,
+  `poll_error`, `can_check`, and live interim `status_text`) across allowed
+  profiles.
+- `POST /a2a/v1/requests/{request_id}/check`: run one immediate on-demand A2A
+  `GetTask` pull for an active or auto-check-paused delegation (optionally
+  restarting a fresh bounded auto-check window with `{"resume_polling": true}`).
+- `POST /a2a/v1/requests/{request_id}/cancel`: cancel an active delegation and
+  request A2A `CancelTask` on the remote peer.
 - `GET`, `PUT`, and `DELETE /a2a/v1/agents/{agent}/avatar`: read, upload, or
   remove cached agent avatars.
 

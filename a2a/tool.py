@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 
-from . import broker, store
+from . import broker, hermes_bridge, store
 
 _PROFILE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 _LOCAL_PLATFORMS = frozenset({"local", "webapp", "cli"})
@@ -29,10 +29,11 @@ _FALLBACK_SECRET_PATTERNS = (
 DELEGATE_SCHEMA = {
     "name": "delegate_async",
     "description": (
-        "Call without arguments to list async agents. Provide agent and task to delegate "
-        "work under the remote agent's normal permissions. Report acceptance and wait for an "
-        "automatic result in this chat. Use the same agent for a follow_up_to on a delivered "
-        "request or a retry_id on an uncertain send. Omit task when retrying."
+        "Call without arguments to list remote A2A agents. Provide agent and task to delegate "
+        "work asynchronously under the remote agent's normal permissions. Report acceptance and "
+        "wait for an automatic result in this chat. Use the same agent with follow_up_to on a "
+        "delivered request to continue its A2A context, retry_id on an uncertain send (omitting "
+        "task), or cancel_id to cancel an active delegation."
     ),
     "parameters": {
         "type": "object",
@@ -46,6 +47,10 @@ DELEGATE_SCHEMA = {
             "retry_id": {
                 "type": "string",
                 "description": "Uncertain request ID from this chat to retry without changing it.",
+            },
+            "cancel_id": {
+                "type": "string",
+                "description": "Active request ID from this chat to cancel.",
             },
         },
         "additionalProperties": False,
@@ -245,8 +250,8 @@ def _redact_text(text: str, ctx) -> str:
         except Exception:
             continue
 
-    # 3. Conservative fallback detector for common high-confidence credentials.
-    redacted = text
+    # 3. Hermes built-in A2A outbound redactor + conservative fallback detector.
+    redacted = hermes_bridge.redact_outbound(text)
     for pattern in _FALLBACK_SECRET_PATTERNS:
         redacted = pattern.sub("[REDACTED]", redacted)
     return redacted
@@ -404,11 +409,26 @@ def delegate_async(args, *, ctx=None, **kwargs) -> str:
     task = params.get("task", "")
     follow_up_to = params.get("follow_up_to", "")
     retry_id = params.get("retry_id", "")
+    cancel_id = params.get("cancel_id", "")
 
-    if not all(isinstance(v, str) for v in (agent, task, follow_up_to, retry_id)):
+    if not all(isinstance(v, str) for v in (agent, task, follow_up_to, retry_id, cancel_id)):
         return _json({"error": "Delegation arguments must be strings."})
 
     default_home = store.default_hermes_home()
+
+    if cancel_id:
+        if any((task, follow_up_to, retry_id)):
+            return _json({"error": "Provide only cancel_id when cancelling a delegation."})
+        result = broker.call_broker(
+            default_home,
+            {
+                "action": "cancel",
+                "origin_profile": origin_profile,
+                "session_id": session_id,
+                "request_id": cancel_id,
+            },
+        )
+        return _json(result)
 
     if not any((agent, task, follow_up_to, retry_id)):
         result = broker.call_broker(

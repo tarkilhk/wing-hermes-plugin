@@ -109,13 +109,19 @@ def test_config_never_writes_secret_reference_or_card_to_yaml(api, hermes_env):
     assert "token" not in body["agents"][0]
     assert body["agents"][0]["allowed_profiles"] == ["default", "ops-bot"]
 
-    # Raw YAML must NEVER contain `${...}` or the raw secret!
+    # Raw YAML must NEVER contain the raw secret, and Wing settings must NEVER contain `${...}`!
+    # Hermes's native `a2a_agents` references only the server-derived deterministic env var.
     raw_yaml = (hermes_env / "config.yaml").read_text()
-    assert "${" not in raw_yaml
     assert secret not in raw_yaml
-    assert "PI_SRE_A2A_BEARER" not in raw_yaml
     parsed = yaml.safe_load(raw_yaml)
     assert "wing_a2a" in parsed["platform_toolsets"]["cli"]
+    wing_settings_yaml = yaml.safe_dump(parsed["plugins"]["entries"]["wing"]["settings"]["a2a"])
+    assert "${" not in wing_settings_yaml
+    assert parsed["a2a_agents"]["pi-sre"]["url"] == "https://pi-sre.example.org"
+    assert parsed["a2a_agents"]["pi-sre"]["auth"] == {
+        "type": "bearer",
+        "token": "${PI_SRE_A2A_BEARER}",
+    }
 
     # Secret lives strictly in default .env
     env_text = (hermes_env / ".env").read_text()
@@ -243,7 +249,7 @@ def test_ledger_scoping_superseding_and_active_requests(tmp_path):
     secret = "secret_token_for_pi_sre_123456"
 
     # Prepare & accept on ops-bot
-    key1, _ = db.prepare(
+    key1, remote_ctx1, parent_task1, push_tok1, task_text1 = db.prepare(
         "ops-bot",
         "pi-sre",
         "https://pi-sre.example.org",
@@ -253,20 +259,31 @@ def test_ledger_scoping_superseding_and_active_requests(tmp_path):
         "",
         "",
     )
-    assert db.sent(key1, "accepted", key1) == "accepted"
+    assert remote_ctx1 == key1
+    assert parent_task1 == ""
+    assert push_tok1
+    assert task_text1 == "Check error logs"
+    assert db.sent(key1, "accepted", "remote-task-1", remote_context_id=remote_ctx1) == "accepted"
 
-    # Receive needs_input callback
-    body, sig = _sign(
+    # Receive needs_input callback (using standard A2A X-A2A-Notification-Token)
+    body, _ = _sign(
         secret,
-        _task_callback(
-            key1,
-            state="TASK_STATE_INPUT_REQUIRED",
-            summary="Prod has 14 errors.",
-            evidence=["prod-loki"],
-            question="Include dev-cluster?",
-        ),
+        {
+            "task": {
+                "id": "remote-task-1",
+                "contextId": remote_ctx1,
+                "status": {
+                    "state": "TASK_STATE_INPUT_REQUIRED",
+                    "message": {
+                        "messageId": "msg-1",
+                        "role": "ROLE_AGENT",
+                        "parts": [{"text": "Include dev-cluster?"}],
+                    },
+                },
+            }
+        },
     )
-    assert db.receive(sig, body, {"pi-sre": secret}) == key1
+    assert db.receive(body, token=push_tok1) == ("accepted", key1)
     db.finish(key1, "delivered")
 
     # Delivered needs_input remains in active_only until superseded
@@ -289,8 +306,8 @@ def test_ledger_scoping_superseding_and_active_requests(tmp_path):
             "",
         )
 
-    # Valid follow-up on ops-bot supersedes key1
-    key2, _ = db.prepare(
+    # Valid follow-up on ops-bot supersedes key1 and reuses A2A contextId + taskId!
+    key2, remote_ctx2, parent_task2, push_tok2, task_text2 = db.prepare(
         "ops-bot",
         "pi-sre",
         "https://pi-sre.example.org",
@@ -300,13 +317,32 @@ def test_ledger_scoping_superseding_and_active_requests(tmp_path):
         key1,
         "",
     )
-    assert db.sent(key2, "accepted", key2) == "accepted"
+    assert remote_ctx2 == remote_ctx1
+    assert parent_task2 == "remote-task-1"
+    assert task_text2 == "Yes include dev"
+    assert db.sent(key2, "accepted", "remote-task-2", remote_context_id=remote_ctx2) == "accepted"
     active_after = db.list_requests(origin_profile="ops-bot", active_only=True)
     assert [r["id"] for r in active_after] == [key2]
 
-    # Complete key2 -> active list clears!
-    body2, sig2 = _sign(secret, _task_callback(key2, state="TASK_STATE_COMPLETED"))
-    assert db.receive(sig2, body2, {"pi-sre": secret}) == key2
+    # Complete key2 via Hermes-style HMAC-signed statusUpdate -> active list clears!
+    body2, sig2 = _sign(
+        secret,
+        {
+            "statusUpdate": {
+                "taskId": "remote-task-2",
+                "contextId": remote_ctx2,
+                "status": {
+                    "state": "TASK_STATE_COMPLETED",
+                    "message": {
+                        "messageId": "msg-2",
+                        "role": "ROLE_AGENT",
+                        "parts": [{"text": "All partitions clean."}],
+                    },
+                },
+            }
+        },
+    )
+    assert db.receive(body2, signature=sig2, secrets={"pi-sre": secret}) == ("accepted", key2)
     db.finish(key2, "delivered")
     assert db.list_requests(origin_profile="ops-bot", active_only=True) == []
 
@@ -342,11 +378,40 @@ def test_host_broker_multi_profile_dispatch_and_revocation(api, hermes_env, monk
 
     sent_calls = []
 
-    def fake_send(origin, bearer, key, message, callback):
-        sent_calls.append((origin, bearer, key, message, callback))
-        return "accepted", key
+    def fake_send_message(
+        base_url,
+        bearer,
+        *,
+        message_id,
+        context_id,
+        task_text,
+        task_id="",
+        callback_url="",
+        push_token="",
+        tenant="",
+        timeout=300.0,
+    ):
+        sent_calls.append(
+            {
+                "base_url": base_url,
+                "bearer": bearer,
+                "message_id": message_id,
+                "context_id": context_id,
+                "task_text": task_text,
+                "callback_url": callback_url,
+                "push_token": push_token,
+            }
+        )
+        return transport.SendOutcome(
+            kind="working",
+            task_id="peer-task-1",
+            context_id=context_id,
+            state="TASK_STATE_WORKING",
+            rpc_url=base_url + "/a2a",
+            push_supported=True,
+        )
 
-    monkeypatch.setattr(transport, "send", fake_send)
+    monkeypatch.setattr(transport, "send_message", fake_send_message)
 
     hb = broker.HostBroker(default_home=hermes_env, port=port, is_gateway_fn=lambda: True)
     hb.start()
@@ -376,7 +441,9 @@ def test_host_broker_multi_profile_dispatch_and_revocation(api, hermes_env, monk
         )
         assert res["status"] == "accepted"
         req_id = res["request_id"]
-        assert sent_calls[0][1] == secret
+        assert sent_calls[0]["bearer"] == secret
+        assert sent_calls[0]["task_text"] == "Inspect nginx errors"
+        assert sent_calls[0]["push_token"]
 
         # travel profile is NOT allowed -> rejected immediately
         denied = broker.call_broker(
@@ -400,17 +467,37 @@ def test_host_broker_multi_profile_dispatch_and_revocation(api, hermes_env, monk
             delivered_rows.append((Path(target_home), dict(row)))
 
         monkeypatch.setattr(delivery, "submit", fake_submit)
-        cb_body, cb_sig = _sign(secret, _task_callback(req_id))
+        cb_payload = {
+            "task": {
+                "id": "peer-task-1",
+                "contextId": req_id,
+                "status": {
+                    "state": "TASK_STATE_COMPLETED",
+                    "message": {
+                        "messageId": "msg-done-1",
+                        "role": "ROLE_AGENT",
+                        "parts": [{"text": "All nginx workers healthy."}],
+                    },
+                },
+            }
+        }
+        cb_body, _ = _sign(secret, cb_payload)
         resp = httpx.post(
             f"http://127.0.0.1:{port}{transport.PATH}",
             content=cb_body,
-            headers={"Content-Type": "application/a2a+json", "X-A2A-Signature": cb_sig},
+            headers={
+                "Content-Type": "application/a2a+json",
+                "X-A2A-Notification-Token": sent_calls[0]["push_token"],
+            },
         )
         assert resp.status_code == 202
         dup = httpx.post(
             f"http://127.0.0.1:{port}{transport.PATH}",
             content=cb_body,
-            headers={"Content-Type": "application/a2a+json", "X-A2A-Signature": cb_sig},
+            headers={
+                "Content-Type": "application/a2a+json",
+                "X-A2A-Notification-Token": sent_calls[0]["push_token"],
+            },
         )
         assert dup.status_code == 200
         assert dup.json()["status"] == "duplicate"
@@ -1046,3 +1133,805 @@ def test_delegate_async_preserves_redaction_in_verified_gui_chat(hermes_env, mon
         )
     )
     assert "sensitive" in res["error"].lower()
+
+
+def test_native_a2a_agents_interop_optional_callback_and_open_peer(api, hermes_env, monkeypatch):
+    # Pre-seed a peer configured directly in Hermes's native a2a_agents (no Wing settings yet!)
+    (hermes_env / "config.yaml").write_text(
+        "a2a_agents:\n"
+        "  local-hermes:\n"
+        "    url: http://127.0.0.1:9900/agents/ops\n"
+        "    timeout: 180\n"
+    )
+    client = TestClient(make_app(api))
+    initial = client.get("/api/plugins/wing/a2a/v1/config")
+    assert initial.status_code == 200
+    body = initial.json()
+    assert body["callback_base_url"] == ""
+    assert len(body["agents"]) == 1
+    assert body["agents"][0]["agent"] == "local-hermes"
+    assert body["agents"][0]["url"] == "http://127.0.0.1:9900/agents/ops"
+    assert body["agents"][0]["has_secret"] is False
+
+    # Add a second open (no-token) peer with empty callback_base_url -> succeeds!
+    saved = client.put(
+        "/api/plugins/wing/a2a/v1/config",
+        json={
+            "revision": body["revision"],
+            "callback_base_url": "",
+            "agents": [
+                {
+                    "agent": "local-hermes",
+                    "url": "http://127.0.0.1:9900/agents/ops",
+                    "allowed_profiles": ["default"],
+                },
+                {
+                    "agent": "grok-peer",
+                    "url": "https://agents.example.org/grok",
+                    "allowed_profiles": ["default", "ops-bot"],
+                },
+            ],
+        },
+    )
+    assert saved.status_code == 200
+    parsed = yaml.safe_load((hermes_env / "config.yaml").read_text())
+    assert parsed["a2a_agents"]["local-hermes"]["url"] == "http://127.0.0.1:9900/agents/ops"
+    assert parsed["a2a_agents"]["local-hermes"]["timeout"] == 180
+    assert "auth" not in parsed["a2a_agents"]["local-hermes"]
+    assert parsed["a2a_agents"]["grok-peer"]["url"] == "https://agents.example.org/grok"
+    assert "auth" not in parsed["a2a_agents"]["grok-peer"]
+
+    # Test connection on an open peer without a token works and reports polling vs push.
+    def fake_discover(http_client, base_url):
+        return (
+            base_url + "/rpc",
+            None,
+            {
+                "name": "Grok Agent",
+                "description": "Standard A2A peer",
+                "skills": ["search"],
+                "push_notifications": False,
+                "streaming": True,
+                "auth_required": False,
+                "protocol_version": "1.0",
+            },
+        )
+
+    import sys
+
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is not None and (mod_name == "a2a.discovery" or mod_name.endswith(".discovery")):
+            if hasattr(mod, "discover_card"):
+                monkeypatch.setattr(mod, "discover_card", fake_discover)
+    tested = client.post(
+        "/api/plugins/wing/a2a/v1/agents/test",
+        json={"agent": "grok-peer", "url": "https://agents.example.org/grok", "token": ""},
+    )
+    assert tested.status_code == 200
+    assert tested.json()["ok"] is True
+    assert "Polling mode" in tested.json()["message"]
+    assert tested.json()["card"]["push_notifications"] is False
+    assert tested.json()["card"]["protocol_version"] == "1.0"
+
+
+def test_standard_a2a_discovery_v03_fallback_and_non_push_peer():
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/agents/ops/.well-known/agent-card.json":
+            return httpx.Response(404)
+        if request.url.path == "/agents/ops/.well-known/agent.json":
+            return httpx.Response(
+                200,
+                json={
+                    "name": "Legacy Hermes A2A",
+                    "description": "v0.3 card without pushNotifications",
+                    "url": "http://127.0.0.1:9900/agents/ops",
+                    "capabilities": {"streaming": True, "pushNotifications": False},
+                    "skills": [{"id": "web", "name": "web_search"}],
+                },
+            )
+        return httpx.Response(404)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as mock_client:
+        rpc_url, tenant, card = discovery.discover_card(
+            mock_client, "http://127.0.0.1:9900/agents/ops"
+        )
+    assert rpc_url == "http://127.0.0.1:9900/agents/ops"
+    assert tenant is None
+    assert card["name"] == "Legacy Hermes A2A"
+    assert card["push_notifications"] is False
+    assert card["streaming"] is True
+    assert card["skills"] == ["web_search"]
+
+
+def test_host_broker_get_task_polling_and_sync_background_and_cancel(api, hermes_env, monkeypatch):
+    client = TestClient(make_app(api))
+    rev = client.get("/api/plugins/wing/a2a/v1/config").json()["revision"]
+    assert (
+        client.put(
+            "/api/plugins/wing/a2a/v1/config",
+            json={
+                "revision": rev,
+                "callback_base_url": "",
+                "agents": [
+                    {
+                        "agent": "poll-peer",
+                        "url": "http://127.0.0.1:9900",
+                        "allowed_profiles": ["default"],
+                    },
+                    {
+                        "agent": "sync-hermes",
+                        "url": "http://127.0.0.1:9901",
+                        "allowed_profiles": ["default"],
+                    },
+                ],
+            },
+        ).status_code
+        == 200
+    )
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    delivered = []
+    monkeypatch.setattr(delivery, "submit", lambda home, row: delivered.append(dict(row)))
+
+    poll_count = {"n": 0}
+    canceled_remote = []
+
+    def fake_send_message(base_url, bearer, *, message_id, context_id, task_text, **kwargs):
+        if base_url.endswith(":9900"):
+            return transport.SendOutcome(
+                kind="working",
+                task_id="poll-task-1" if "cancel" not in task_text else "cancel-task-1",
+                context_id=context_id,
+                state="TASK_STATE_WORKING",
+                rpc_url=base_url,
+                push_supported=False,
+            )
+        # Simulate slow synchronous Hermes A2A server exceeding ack_wait
+        time.sleep(0.6)
+        return transport.SendOutcome(
+            kind="terminal",
+            task_id="sync-task-1",
+            context_id=context_id,
+            state="TASK_STATE_COMPLETED",
+            rpc_url=base_url,
+            payload={
+                "id": "sync-task-1",
+                "contextId": context_id,
+                "status": {
+                    "state": "TASK_STATE_COMPLETED",
+                    "message": {
+                        "role": "ROLE_AGENT",
+                        "parts": [{"text": "Finished synchronously in background!"}],
+                    },
+                },
+                "artifacts": [
+                    {
+                        "artifactId": "a1",
+                        "parts": [
+                            {"text": "Finished synchronously in background!"},
+                            {"url": "https://logs.example.org/run-1", "filename": "run-1.log"},
+                        ],
+                    }
+                ],
+            },
+        )
+
+    def fake_get_task(rpc_url, bearer, task_id, *, tenant="", timeout=15.0, **kwargs):
+        poll_count["n"] += 1
+        if task_id == "cancel-task-1":
+            return {
+                "id": task_id,
+                "contextId": "ctx",
+                "status": {"state": "TASK_STATE_WORKING"},
+            }
+        if poll_count["n"] < 2:
+            return {
+                "id": task_id,
+                "contextId": "ctx",
+                "status": {
+                    "state": "TASK_STATE_WORKING",
+                    "message": {"role": "ROLE_AGENT", "parts": [{"text": "Scanning cluster"}]},
+                },
+            }
+        return {
+            "id": task_id,
+            "contextId": "ctx",
+            "status": {
+                "state": "TASK_STATE_COMPLETED",
+                "message": {"role": "ROLE_AGENT", "parts": [{"text": "Cluster healthy via poll."}]},
+            },
+        }
+
+    def fake_cancel_task(rpc_url, bearer, task_id, *, tenant="", timeout=15.0, **kwargs):
+        canceled_remote.append((rpc_url, task_id))
+        return {"id": task_id, "status": {"state": "TASK_STATE_CANCELED"}}
+
+    monkeypatch.setattr(transport, "send_message", fake_send_message)
+    monkeypatch.setattr(transport, "get_task", fake_get_task)
+    monkeypatch.setattr(transport, "cancel_task", fake_cancel_task)
+
+    hb = broker.HostBroker(
+        default_home=hermes_env,
+        port=port,
+        is_gateway_fn=lambda: True,
+        ack_wait=0.08,
+        poll_backoff=(0.05, 0.05, 0.05),
+    )
+    hb.start()
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not broker.receiver_status(hermes_env).get("ready"):
+            time.sleep(0.05)
+
+        # 1. Polling peer (no callback_base_url, no token!) -> delivers via GetTask polling
+        r1 = broker.call_broker(
+            hermes_env,
+            {
+                "action": "dispatch",
+                "origin_profile": "default",
+                "session_id": "sess-poll",
+                "agent": "poll-peer",
+                "task": "Check cluster health",
+            },
+        )
+        assert r1["status"] == "accepted"
+
+        # 2. Slow blocking/sync peer -> returns immediately (< ack_wait+overhead) and delivers async!
+        t0 = time.monotonic()
+        r2 = broker.call_broker(
+            hermes_env,
+            {
+                "action": "dispatch",
+                "origin_profile": "default",
+                "session_id": "sess-sync",
+                "agent": "sync-hermes",
+                "task": "Run deep analysis",
+            },
+        )
+        assert r2["status"] == "accepted"
+        assert time.monotonic() - t0 < 0.45
+
+        deadline = time.monotonic() + 5
+        while len(delivered) < 2 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert len(delivered) == 2
+        reports_by_session = {row["session"]: json.loads(row["report"]) for row in delivered}
+        assert reports_by_session["sess-poll"]["summary"] == "Cluster healthy via poll."
+        assert reports_by_session["sess-sync"]["summary"] == "Finished synchronously in background!"
+        assert reports_by_session["sess-sync"]["evidence"] == [
+            "run-1.log: https://logs.example.org/run-1"
+        ]
+
+        # 3. Cancel active task via REST API -> marks canceled and sends CancelTask to peer!
+        r3 = broker.call_broker(
+            hermes_env,
+            {
+                "action": "dispatch",
+                "origin_profile": "default",
+                "session_id": "sess-cancel",
+                "agent": "poll-peer",
+                "task": "Long task to cancel",
+            },
+        )
+        assert r3["status"] == "accepted"
+        cancel_resp = client.post(f"/api/plugins/wing/a2a/v1/requests/{r3['request_id']}/cancel")
+        assert cancel_resp.status_code == 200
+        assert cancel_resp.json()["status"] == "canceled"
+        assert canceled_remote == [("http://127.0.0.1:9900", "cancel-task-1")]
+    finally:
+        hb.stop()
+
+
+def test_probe_polling_support_detects_supported_and_sync_only_peers():
+    def supported_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/agent-card.json"):
+            return httpx.Response(
+                200,
+                json={
+                    "name": "Polling Peer",
+                    "supportedInterfaces": [
+                        {
+                            "url": "http://127.0.0.1:9900/rpc",
+                            "protocolBinding": "JSONRPC",
+                            "protocolVersion": "1.0",
+                        }
+                    ],
+                    "capabilities": {"pushNotifications": False},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": "wing-probe",
+                "error": {"code": -32001, "message": "task not found"},
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(supported_handler)) as c1:
+        _, _, card1 = discovery.discover_card(c1, "http://127.0.0.1:9900", probe_polling=True)
+    assert card1["polling_supported"] is True
+
+    def sync_only_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/agent-card.json"):
+            return httpx.Response(
+                200,
+                json={
+                    "name": "Stateless Sync Peer",
+                    "supportedInterfaces": [
+                        {
+                            "url": "http://127.0.0.1:9900/rpc",
+                            "protocolBinding": "JSONRPC",
+                            "protocolVersion": "1.0",
+                        }
+                    ],
+                    "capabilities": {"pushNotifications": False},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": "wing-probe",
+                "error": {"code": -32601, "message": "Method not found"},
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(sync_only_handler)) as c2:
+        _, _, card2 = discovery.discover_card(c2, "http://127.0.0.1:9900", probe_polling=True)
+    assert card2["polling_supported"] is False
+
+
+def test_bounded_polling_pauses_cleanly_and_manual_check_delivers_answer(
+    api, hermes_env, monkeypatch
+):
+    client = TestClient(make_app(api))
+    rev = client.get("/api/plugins/wing/a2a/v1/config").json()["revision"]
+    assert (
+        client.put(
+            "/api/plugins/wing/a2a/v1/config",
+            json={
+                "revision": rev,
+                "callback_base_url": "",
+                "agents": [
+                    {
+                        "agent": "long-runner",
+                        "url": "http://127.0.0.1:9910",
+                        "allowed_profiles": ["default"],
+                    }
+                ],
+            },
+        ).status_code
+        == 200
+    )
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    delivered = []
+    monkeypatch.setattr(delivery, "submit", lambda home, row: delivered.append(dict(row)))
+
+    peer_state = {"done": False, "polls": 0}
+
+    def fake_send_message(base_url, bearer, *, message_id, context_id, task_text, **kwargs):
+        return transport.SendOutcome(
+            kind="working",
+            task_id="overnight-task-1",
+            context_id=context_id,
+            state="TASK_STATE_WORKING",
+            rpc_url=base_url,
+            push_supported=False,
+        )
+
+    def fake_get_task(rpc_url, bearer, task_id, *, tenant="", timeout=15.0, **kwargs):
+        peer_state["polls"] += 1
+        if not peer_state["done"]:
+            return {
+                "id": task_id,
+                "contextId": "ctx",
+                "status": {
+                    "state": "TASK_STATE_WORKING",
+                    "message": {
+                        "role": "ROLE_AGENT",
+                        "parts": [{"text": f"Step {peer_state['polls']} running"}],
+                    },
+                },
+            }
+        return {
+            "id": task_id,
+            "contextId": "ctx",
+            "status": {
+                "state": "TASK_STATE_COMPLETED",
+                "message": {
+                    "role": "ROLE_AGENT",
+                    "parts": [{"text": "Overnight migration complete!"}],
+                },
+            },
+        }
+
+    monkeypatch.setattr(transport, "send_message", fake_send_message)
+    monkeypatch.setattr(transport, "get_task", fake_get_task)
+
+    # Short 2-tick poll schedule so auto-check pauses deterministically after 2 checks.
+    hb = broker.HostBroker(
+        default_home=hermes_env,
+        port=port,
+        is_gateway_fn=lambda: True,
+        ack_wait=0.2,
+        poll_backoff=(0.03, 0.03),
+    )
+    hb.start()
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not broker.receiver_status(hermes_env).get("ready"):
+            time.sleep(0.03)
+
+        res = broker.call_broker(
+            hermes_env,
+            {
+                "action": "dispatch",
+                "origin_profile": "default",
+                "session_id": "sess-long",
+                "agent": "long-runner",
+                "task": "Run overnight migration",
+            },
+        )
+        assert res["status"] == "accepted"
+        assert res["delivery_mode"] == "polling"
+        req_id = res["request_id"]
+
+        # Wait until bounded schedule finishes -> poll_state transitions cleanly to 'paused'.
+        deadline = time.monotonic() + 5
+        row = None
+        while time.monotonic() < deadline:
+            rows = client.get("/api/plugins/wing/a2a/v1/requests").json()["requests"]
+            row = next((r for r in rows if r["id"] == req_id), None)
+            if row and row.get("poll_state") == "paused":
+                break
+            time.sleep(0.03)
+        assert row is not None
+        assert row["delivery_status"] == "accepted"
+        assert row["poll_state"] == "paused"
+        assert row["can_check"] is True
+        assert row["last_checked_at"] is not None
+        assert peer_state["polls"] == 2
+        assert delivered == []
+
+        # Remote agent finishes later -> manual Check now delivers immediately!
+        peer_state["done"] = True
+        check_resp = client.post(f"/api/plugins/wing/a2a/v1/requests/{req_id}/check", json={})
+        assert check_resp.status_code == 200
+        assert check_resp.json()["delivered"] is True
+
+        deadline = time.monotonic() + 5
+        while not delivered and time.monotonic() < deadline:
+            time.sleep(0.03)
+        assert len(delivered) == 1
+        assert json.loads(delivered[0]["report"])["summary"] == "Overnight migration complete!"
+    finally:
+        hb.stop()
+
+
+def test_review_security_and_protocol_regressions(api, hermes_env, monkeypatch):
+    """Covers Astra 6.3 review findings: delete/recreate secret cleanup, custom native auth
+    preservation, URL-rotation bearer isolation, v0.3 payload shape, artifactUpdate + statusUpdate,
+    HTTP 410 definitive GetTaskError, push completion poller-slot release, and session-scoped cancel.
+    """
+    client = TestClient(make_app(api))
+
+    # 1. Deleting an agent removes its .env token; recreating with no token does NOT leak it.
+    rev = client.get("/api/plugins/wing/a2a/v1/config").json()["revision"]
+    r = client.put(
+        "/api/plugins/wing/a2a/v1/config",
+        json={
+            "revision": rev,
+            "callback_base_url": "",
+            "agents": [
+                {
+                    "agent": "recreated",
+                    "url": "https://peer-a.example.test/a2a",
+                    "token": "secret-for-peer-a-1234",
+                    "allowed_profiles": ["default"],
+                }
+            ],
+        },
+    )
+    assert r.status_code == 200
+    assert "RECREATED_A2A_BEARER=secret-for-peer-a-1234" in (hermes_env / ".env").read_text()
+
+    # Delete the agent.
+    r = client.put(
+        "/api/plugins/wing/a2a/v1/config",
+        json={"revision": r.json()["revision"], "callback_base_url": "", "agents": []},
+    )
+    assert r.status_code == 200
+    assert "RECREATED_A2A_BEARER" not in (hermes_env / ".env").read_text()
+
+    # Recreate under same name with a different URL and no token -> secret must remain None.
+    r = client.put(
+        "/api/plugins/wing/a2a/v1/config",
+        json={
+            "revision": r.json()["revision"],
+            "callback_base_url": "",
+            "agents": [
+                {
+                    "agent": "recreated",
+                    "url": "https://peer-b.example.test/a2a",
+                    "allowed_profiles": ["default"],
+                }
+            ],
+        },
+    )
+    assert r.status_code == 200
+    rt = store.load_runtime_config(hermes_env)
+    assert rt["agents"]["recreated"]["secret"] is None
+
+    # 2. Preserves existing native Hermes ${CUSTOM_TOKEN} auth across unrelated settings saves.
+    cfg_path = hermes_env / "config.yaml"
+    raw_cfg = yaml.safe_load(cfg_path.read_text())
+    raw_cfg["a2a_agents"]["native-custom"] = {
+        "url": "https://native-custom.example.test/a2a",
+        "auth": {"type": "bearer", "token": "${CUSTOM_NATIVE_TOKEN}"},
+        "timeout": 60,
+    }
+    cfg_path.write_text(yaml.safe_dump(raw_cfg, sort_keys=False))
+    with (hermes_env / ".env").open("a", encoding="utf-8") as fh:
+        fh.write("CUSTOM_NATIVE_TOKEN=custom-secret-value-999\n")
+
+    snap = client.get("/api/plugins/wing/a2a/v1/config").json()
+    agents_payload = [
+        {
+            "agent": a["agent"],
+            "url": a["url"],
+            "allowed_profiles": a["allowed_profiles"] or ["default"],
+        }
+        for a in snap["agents"]
+    ]
+    r = client.put(
+        "/api/plugins/wing/a2a/v1/config",
+        json={
+            "revision": snap["revision"],
+            "callback_base_url": "https://gw.example.test",
+            "agents": agents_payload,
+        },
+    )
+    assert r.status_code == 200
+    after_cfg = yaml.safe_load(cfg_path.read_text())
+    assert after_cfg["a2a_agents"]["native-custom"]["auth"]["token"] == "${CUSTOM_NATIVE_TOKEN}"
+    assert store.load_runtime_config(hermes_env)["agents"]["native-custom"]["secret"] == (
+        "custom-secret-value-999"
+    )
+
+    # 3. v0.3 message/send payload shape uses role="user", kind discriminators, and blocking=False.
+    v03_body = transport.build_send_request(
+        message_id="msg-1",
+        context_id="ctx-1",
+        task_text="Check status",
+        callback_url="https://gw.example.test/a2a/v1/callback",
+        push_token="tok-123",
+        method="message/send",
+    )
+    assert v03_body["params"]["message"]["kind"] == "message"
+    assert v03_body["params"]["message"]["role"] == "user"
+    assert v03_body["params"]["message"]["parts"] == [{"kind": "text", "text": "Check status"}]
+    assert v03_body["params"]["configuration"]["blocking"] is False
+    assert v03_body["params"]["configuration"]["pushNotificationConfig"]["url"] == (
+        "https://gw.example.test/a2a/v1/callback"
+    )
+
+    # 4. HTTP 410 on GetTask raises definitive GetTaskError(not_found=True).
+    def _mock_410(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(410, text="Gone")
+
+    monkeypatch.setattr(
+        discovery,
+        "client",
+        lambda bearer, timeout=15.0: httpx.Client(transport=httpx.MockTransport(_mock_410)),
+    )
+    with pytest.raises(transport.GetTaskError) as exc_info:
+        transport.get_task("https://peer.example.test/a2a", None, "task-gone")
+    assert exc_info.value.definitive is True
+    assert exc_info.value.not_found is True
+
+    # 5. artifactUpdate followed by statusUpdate(COMPLETED) without message preserves artifact text.
+    lg = ledger.Ledger(store.a2a_data_dir(hermes_env))
+    req_id, _ctx, _parent, push_tok, _task = lg.prepare(
+        "default",
+        "recreated",
+        "https://peer-b.example.test",
+        "https://gw.example.test/a2a/v1/callback",
+        "sess-art",
+        "Produce report",
+        "",
+        "",
+    )
+    lg.sent(
+        req_id,
+        "accepted",
+        task_id="task-art-1",
+        rpc_url="https://peer-b.example.test/a2a",
+        push_registered=True,
+        delivery_mode="push",
+        poll_state="active",
+    )
+    art_body = json.dumps(
+        {
+            "artifactUpdate": {
+                "taskId": "task-art-1",
+                "contextId": req_id,
+                "artifact": {
+                    "artifactId": "a1",
+                    "parts": [{"text": "Actual artifact answer: 42 pods healthy."}],
+                },
+            }
+        }
+    ).encode("utf-8")
+    assert lg.receive(art_body, token=push_tok) == ("progress", None)
+    done_body = json.dumps(
+        {
+            "statusUpdate": {
+                "taskId": "task-art-1",
+                "contextId": req_id,
+                "status": {"state": "TASK_STATE_COMPLETED"},
+            }
+        }
+    ).encode("utf-8")
+    outcome, key = lg.receive(done_body, token=push_tok)
+    assert (outcome, key) == ("accepted", req_id)
+    row = lg.get_request(req_id)
+    assert row is not None
+    assert "42 pods healthy." in json.loads(row["report"])["summary"]
+
+    # 6. Session-scoped cancel cannot cancel another chat's delegation in the same profile.
+    req2_id, *_ = lg.prepare(
+        "default",
+        "recreated",
+        "https://peer-b.example.test",
+        "",
+        "sess-A",
+        "Chat A task",
+        "",
+        "",
+    )
+    lg.sent(req2_id, "accepted", task_id="task-a", rpc_url="https://peer-b.example.test/a2a")
+    assert lg.cancel(req2_id, origin_profile="default", session_id="sess-B") is None
+    assert lg.cancel(req2_id, origin_profile="default", session_id="sess-A") is not None
+
+    # 7. URL-rotation bearer isolation: broker refuses to send B's token to A's persisted rpc_url.
+    hb = broker.HostBroker(default_home=hermes_env, port=0, is_gateway_fn=lambda: True)
+    hb.ledger = lg
+    req3_id, *_ = lg.prepare(
+        "default",
+        "native-custom",
+        "https://old-peer.example.test",
+        "",
+        "sess-rot",
+        "Check old peer",
+        "",
+        "",
+    )
+    lg.sent(req3_id, "accepted", task_id="task-old", rpc_url="https://old-peer.example.test/a2a")
+    row3 = lg.get_request(req3_id)
+    assert row3 is not None
+    bearer, matches = hb._resolve_peer_for_row(row3)
+    assert matches is False
+    assert bearer is None
+    check_res = hb._rpc_check({"request_id": req3_id, "origin_profile": "default"})
+    assert "URL changed" in check_res["error"]
+
+
+def test_v03_card_skips_v1_round_trip_on_send_poll_and_cancel(monkeypatch):
+    """When a peer's Agent Card declares A2A 0.3, send/probe/poll/cancel go straight to v0.3 methods."""
+    seen_methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/.well-known/agent-card.json":
+            return httpx.Response(404)
+        if request.url.path == "/.well-known/agent.json":
+            return httpx.Response(
+                200,
+                json={
+                    "name": "Legacy ADK Bot",
+                    "url": "https://v03.example.test/rpc",
+                    "protocolVersion": "0.3.0",
+                    "capabilities": {"pushNotifications": False},
+                },
+            )
+        body = json.loads(request.content.decode("utf-8"))
+        method = body["method"]
+        seen_methods.append(method)
+        if method == "tasks/get" and body["params"]["id"] == "wing-capability-probe":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "error": {"code": -32001, "message": "Task not found"},
+                },
+            )
+        if method == "message/send":
+            assert body["params"]["message"]["role"] == "user"
+            assert body["params"]["message"]["kind"] == "message"
+            assert body["params"]["configuration"]["blocking"] is False
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "id": "v03-task-1",
+                        "contextId": "ctx-v03",
+                        "status": {"state": "working"},
+                    },
+                },
+            )
+        if method == "tasks/get":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "id": "v03-task-1",
+                        "contextId": "ctx-v03",
+                        "status": {
+                            "state": "completed",
+                            "message": {
+                                "role": "agent",
+                                "parts": [{"kind": "text", "text": "v0.3 done"}],
+                            },
+                        },
+                    },
+                },
+            )
+        if method == "tasks/cancel":
+            return httpx.Response(
+                200,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {"id": "v03-task-1", "status": {"state": "canceled"}},
+                },
+            )
+        raise AssertionError(f"Unexpected v1.0 round-trip method on v0.3 peer: {method}")
+
+    monkeypatch.setattr(
+        discovery,
+        "client",
+        lambda bearer, timeout=15.0: httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    with discovery.client(None) as c:
+        rpc_url, _tenant, summary = discovery.discover_card(
+            c, "https://v03.example.test", probe_polling=True
+        )
+    assert summary["protocol_version"] == "0.3.0"
+    assert summary["polling_supported"] is True
+
+    outcome = transport.send_message(
+        "https://v03.example.test",
+        None,
+        message_id="m1",
+        context_id="ctx-v03",
+        task_text="Hello v0.3",
+    )
+    assert outcome.kind == "working"
+    assert outcome.protocol_version == "0.3"
+
+    task_obj = transport.get_task(
+        rpc_url, None, "v03-task-1", protocol_version=outcome.protocol_version
+    )
+    assert task_obj["status"]["state"] == "completed"
+
+    canceled = transport.cancel_task(
+        rpc_url, None, "v03-task-1", protocol_version=outcome.protocol_version
+    )
+    assert canceled is not None
+    # Every RPC went directly to v0.3 with zero wasted v1.0 calls.
+    assert seen_methods == ["tasks/get", "message/send", "tasks/get", "tasks/cancel"]

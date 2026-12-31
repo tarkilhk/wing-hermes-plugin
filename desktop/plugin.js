@@ -30,13 +30,20 @@ function tokenKey(name) {
   return name.toUpperCase().replace(/[.-]/g, '_').replace(/^(?=\d)/, '_')
 }
 
-function validOrigin(value, agent = false) {
+function validOrigin(value) {
   if (!/^https?:\/\/(?:[A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\])(?::\d+)?$/.test(value)) return false
   try {
     const url = new URL(value)
-    return url.port !== '0' && (!agent || url.protocol === 'https:' ||
-      ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) ||
-      /^http:\/\/[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?:\d+$/i.test(value))
+    return url.port !== '0'
+  } catch { return false }
+}
+
+function validAgentUrl(value) {
+  if (!value || /[\s\\#?\x00-\x1f]/.test(value) || value.includes('${')) return false
+  try {
+    const url = new URL(value)
+    return (url.protocol === 'http:' || url.protocol === 'https:') &&
+      Boolean(url.hostname) && url.port !== '0' && !url.username && !url.password
   } catch { return false }
 }
 
@@ -45,8 +52,8 @@ function issue(rows, row, field) {
   if (!value) return 'Required'
   if (field === 'agent') {
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(value)) return 'Start with a letter or digit. Use up to 64 letters, digits, dots, underscores or hyphens.'
-    if (rows.some(other => row !== other && tokenKey(other.agent) === tokenKey(value))) return 'Choose another name. These agents would share a secret.'
-  } else if (!validOrigin(value, true)) return 'Use HTTPS or a local HTTP tunnel for the agent URL.'
+    if (rows.some(other => row !== other && tokenKey(other.agent) === tokenKey(value))) return 'Choose another name. These agents would share a token key.'
+  } else if (!validAgentUrl(value)) return 'Enter a valid HTTP or HTTPS A2A agent URL.'
 }
 
 function normalizeProfiles(list) {
@@ -70,9 +77,15 @@ function AgentCardSummary({ card: agentCard }) {
     return null
   }
   const skills = Array.isArray(agentCard.skills) ? agentCard.skills : []
+  const proto = agentCard.protocol_version ? 'A2A ' + agentCard.protocol_version : null
+  const mode = typeof agentCard.push_notifications === 'boolean'
+    ? (agentCard.push_notifications ? 'Push' : 'Polling')
+    : null
   return h('div', { style: cardBox },
     h('div', { style: bar },
       h('strong', { style: { fontSize: 13 } }, agentCard.name || 'Agent Card'),
+      proto && h('span', { style: pill }, proto),
+      mode && h('span', { style: pill }, mode),
       agentCard.checked_at && h('span', { style: muted }, 'Checked ' + agentCard.checked_at)
     ),
     agentCard.description && h('p', { style: { ...muted, margin: 0 } }, agentCard.description),
@@ -88,10 +101,12 @@ function AgentCardSummary({ card: agentCard }) {
 
 function ReceiverBanner({ receiver }) {
   const ready = Boolean(receiver?.ready)
+  const pushEnabled = Boolean(receiver?.push_enabled)
+  const badge = !ready ? 'Unavailable' : (pushEnabled ? 'Push & polling ready' : 'Polling ready')
   return h('section', { style: card },
     h('div', { style: bar },
-      h('strong', null, 'Callback receiver'),
-      h('span', { style: { ...pill, ...(ready ? okText : warning) } }, ready ? 'Ready' : 'Unavailable')
+      h('strong', null, 'Host broker'),
+      h('span', { style: { ...pill, ...(ready ? okText : warning) } }, badge)
     ),
     !ready && receiver?.error && h('p', { style: { ...muted, margin: 0 } }, receiver.error)
   )
@@ -102,8 +117,6 @@ function ConnectionTest({ row, original, rest, saving, valid, onCard }) {
   const latestRef = useRef({ agent: row.agent, url: row.url })
   latestRef.current = { agent: row.agent, url: row.url }
   const current = result?.rowId === row.id && result?.agent === row.agent && result?.url === row.url ? result : null
-  const savedSecret = row.has_secret && original?.agent === row.agent && original?.url === row.url
-  const needsSecret = !row.token && !savedSecret
 
   async function test() {
     const { id: rowId, agent, url, token } = row
@@ -126,13 +139,13 @@ function ConnectionTest({ row, original, rest, saving, valid, onCard }) {
     h(Button, {
       type: 'button',
       variant: 'outline',
-      disabled: saving || !valid || needsSecret || current?.pending,
+      disabled: saving || !valid || current?.pending,
       onClick: test
     }, current?.pending ? 'Testing…' : 'Test connection'),
     h('span', {
       role: 'status',
       style: { ...muted, flex: '1 1 180px', ...(current?.ok === false ? warning : {}) }
-    }, current?.message || (valid && needsSecret ? 'Enter the shared secret to test this address.' : ''))
+    }, current?.message || '')
   )
 }
 
@@ -241,14 +254,13 @@ function Editor({ epoch, rest }) {
   }
 
   const currentComparable = comparableRows(rows)
-  const dirty = base !== saved.base || rows.some(row => row.token) ||
+  const dirty = base !== saved.base || rows.some(row => row.token || row.clear_token) ||
     JSON.stringify(currentComparable) !== JSON.stringify(comparableRows(saved.rows))
-  const invalid = ((base || rows.length) && !validOrigin(base)) ||
+  const invalid = (Boolean(base) && !validOrigin(base)) ||
     rows.some(row => {
       const original = saved.rows.find(item => item.id === row.id)
-      const needsFreshSecret = urlChangedForSaved(row, original)
-      return (!row.has_secret && !row.token) ||
-        (needsFreshSecret && !row.token) ||
+      const needsFreshSecret = urlChangedForSaved(row, original) && !row.clear_token
+      return (needsFreshSecret && !row.token) ||
         ['agent', 'url'].some(field => issue(rows, row, field))
     })
 
@@ -282,6 +294,7 @@ function Editor({ epoch, rest }) {
             agent: row.agent,
             url: row.url,
             token: row.token,
+            clear_token: Boolean(row.clear_token),
             allowed_profiles: normalizeProfiles(row.allowed_profiles)
           }))
         }
@@ -332,7 +345,7 @@ function Editor({ epoch, rest }) {
     h(ReceiverBanner, { receiver }),
     h('section', { style: card },
       h('label', { style: { ...stack, gap: 6 } },
-        h('strong', null, 'Callback base URL'),
+        h('strong', null, 'Callback base URL (optional)'),
         h(Input, {
           value: base,
           disabled: saving,
@@ -344,9 +357,9 @@ function Editor({ epoch, rest }) {
       ),
       h('p', { style: base && !validOrigin(base) ? warning : { ...muted, overflowWrap: 'anywhere', margin: 0 } },
         !base
-          ? 'Enter the address remote agents use to reach Hermes.'
+          ? 'Optional. Leave blank to use standard A2A GetTask polling. Set an origin reaching port 8644 to receive instant push notifications.'
           : validOrigin(base)
-            ? 'Agents send replies to ' + base + '/a2a/notifications'
+            ? 'Push-capable agents send updates to ' + base + '/a2a/notifications'
             : 'Enter an HTTP or HTTPS callback base URL without a path or trailing slash.')
     ),
     h('div', { style: bar },
@@ -370,10 +383,10 @@ function Editor({ epoch, rest }) {
         ])
       }, '+ Add remote agent')
     ),
-    !rows.length && h('p', { style: muted }, 'Add an agent that supports A2A task push notifications.'),
+    !rows.length && h('p', { style: muted }, 'Add any A2A-compliant remote agent (stored in Hermes a2a_agents).'),
     ...rows.map((row, i) => {
       const original = saved.rows.find(item => item.id === row.id)
-      const needsFreshSecret = urlChangedForSaved(row, original)
+      const needsFreshSecret = urlChangedForSaved(row, original) && !row.clear_token
       const knownNames = new Set(profiles.map(p => p.profile))
       const extraProfiles = normalizeProfiles(row.allowed_profiles)
         .filter(name => !knownNames.has(name))
@@ -388,11 +401,11 @@ function Editor({ epoch, rest }) {
         style: card
       },
         h('div', { style: columns },
-          input(row, 'agent', 'Agent name', 'pi-sre'),
-          input(row, 'url', 'A2A agent URL', 'https://agent.example.org')
+          input(row, 'agent', 'Agent name', 'researcher'),
+          input(row, 'url', 'A2A agent URL', 'http://127.0.0.1:9900')
         ),
         h('label', { style: { ...stack, gap: 6 } },
-          h('span', { style: { fontSize: 13, fontWeight: 500 } }, 'Shared secret'),
+          h('span', { style: { fontSize: 13, fontWeight: 500 } }, 'Bearer token (optional)'),
           h(Input, {
             type: 'password',
             autoComplete: 'new-password',
@@ -401,15 +414,15 @@ function Editor({ epoch, rest }) {
             value: row.token,
             disabled: saving,
             placeholder: needsFreshSecret
-              ? 'Enter a fresh shared secret for the new URL'
-              : row.has_secret
-                ? 'Leave blank to keep the saved secret'
-                : 'Paste shared secret',
+              ? 'Enter a fresh bearer token for the new URL'
+              : row.has_secret && !row.clear_token
+                ? 'Leave blank to keep the saved token'
+                : 'Optional bearer token (leave blank for open/local peers)',
             onChange: event => edit(rows.map(item =>
-              item === row ? { ...row, token: event.target.value.trim() } : item))
+              item === row ? { ...row, token: event.target.value.trim(), clear_token: false } : item))
           }),
           needsFreshSecret && !row.token && h('span', { style: warning },
-            'Enter a shared secret when changing an agent\'s URL.')
+            "Enter a fresh bearer token (or clear the saved token) when changing an agent's URL.")
         ),
         h('div', { style: { ...stack, gap: 8 } },
           h('span', { style: { fontSize: 13, fontWeight: 500 } }, 'Allowed profiles'),

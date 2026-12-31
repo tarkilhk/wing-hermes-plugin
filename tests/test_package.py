@@ -37,5 +37,7 @@ def test_release_is_deterministic_and_loads_without_desktop_dependencies(tmp_pat
         "/a2a/v1/config",
         "/a2a/v1/agents/test",
         "/a2a/v1/requests",
+        "/a2a/v1/requests/{request_id}/cancel",
+        "/a2a/v1/requests/{request_id}/check",
         "/a2a/v1/agents/{agent}/avatar",
     }
