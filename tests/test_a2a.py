@@ -2035,3 +2035,362 @@ def test_rename_agent_migrates_secret_card_avatar_and_ledger(api, hermes_env):
         ).status_code
         == 409
     )
+
+
+def test_project_a2a_result_extracts_failure_reasons_from_alternate_shapes():
+    # 1. Plain string status.message
+    rep, outcome, _, _ = ledger.project_a2a_result(
+        {
+            "id": "remote-task-1",
+            "status": {"state": "TASK_STATE_FAILED", "message": "Provider quota exhausted."},
+        },
+        "req-1",
+    )
+    data = json.loads(rep)
+    assert outcome == "failed"
+    assert data["summary"] == "Provider quota exhausted."
+    assert "Remote task ID: remote-task-1" in data["evidence"]
+
+    # 2. Structured data part with error/code (no summary key)
+    rep, outcome, _, _ = ledger.project_a2a_result(
+        {
+            "id": "req-2",
+            "status": {
+                "state": "TASK_STATE_FAILED",
+                "message": {
+                    "role": "ROLE_AGENT",
+                    "parts": [{"data": {"code": "E_TIMEOUT", "error": "SSH dial timed out"}}],
+                },
+            },
+        },
+        "req-2",
+    )
+    data = json.loads(rep)
+    assert outcome == "failed"
+    assert data["summary"] == "SSH dial timed out (code E_TIMEOUT)"
+
+    # 3. status.error / status.metadata fallback (does not duplicate code already in message)
+    rep, outcome, _, _ = ledger.project_a2a_result(
+        {
+            "id": "req-3",
+            "status": {
+                "state": "TASK_STATE_FAILED",
+                "metadata": {"error_message": "Upstream returned 503", "code": 503},
+            },
+        },
+        "req-3",
+    )
+    data = json.loads(rep)
+    assert outcome == "failed"
+    assert data["summary"] == "Upstream returned 503"
+
+    rep_code, outcome_code, _, _ = ledger.project_a2a_result(
+        {
+            "id": "req-3b",
+            "status": {
+                "state": "TASK_STATE_FAILED",
+                "metadata": {"error_message": "Upstream unavailable", "code": 503},
+            },
+        },
+        "req-3b",
+    )
+    data_code = json.loads(rep_code)
+    assert outcome_code == "failed"
+    assert data_code["summary"] == "Upstream unavailable (code 503)"
+
+    # 4. task.history last agent message (ignoring ROLE_USER prompts)
+    rep, outcome, _, _ = ledger.project_a2a_result(
+        {
+            "id": "req-4",
+            "status": {"state": "TASK_STATE_FAILED"},
+            "history": [
+                {"role": "ROLE_USER", "parts": [{"text": "Check pod logs"}]},
+                {
+                    "role": "ROLE_AGENT",
+                    "parts": [{"text": "kubectl failed: unauthorized for namespace prod"}],
+                },
+            ],
+        },
+        "req-4",
+    )
+    data = json.loads(rep)
+    assert outcome == "failed"
+    assert data["summary"] == "kubectl failed: unauthorized for namespace prod"
+
+    # 5. task.history with only ROLE_USER must NOT echo user prompt as failure reason
+    rep, outcome, _, _ = ledger.project_a2a_result(
+        {
+            "id": "req-5",
+            "status": {"state": "TASK_STATE_FAILED"},
+            "history": [{"role": "ROLE_USER", "parts": [{"text": "Private user prompt"}]}],
+        },
+        "req-5",
+    )
+    data = json.loads(rep)
+    assert outcome == "failed"
+    assert "Private user prompt" not in data["summary"]
+    assert data["summary"] == "Remote agent reported task failure without an error message."
+
+
+def test_project_a2a_result_distinguishes_empty_terminal_states_and_adds_diagnostics():
+    # Empty TASK_STATE_FAILED with broker diagnostics
+    rep, outcome, _, _ = ledger.project_a2a_result(
+        {"id": "peer-task-99", "status": {"state": "TASK_STATE_FAILED"}},
+        "req-empty-fail",
+        secret_to_scrub="top-secret-token-1234",
+        diagnostics={
+            "source": "push callback",
+            "remote_task_id": "peer-task-99",
+            "last_status_text": "Calling peer with top-secret-token-1234",
+            "last_poll_error": "GetTask returned HTTP 502",
+            "elapsed_seconds": 19,
+        },
+    )
+    data = json.loads(rep)
+    assert outcome == "failed"
+    assert data["summary"] == "Remote agent reported task failure without an error message."
+    assert "A2A state: TASK_STATE_FAILED" in data["evidence"]
+    assert "Received via: push callback" in data["evidence"]
+    assert "Remote task ID: peer-task-99" in data["evidence"]
+    assert "Last progress: Calling peer with [REDACTED]" in data["evidence"]
+    assert "Last poll error: GetTask returned HTTP 502" in data["evidence"]
+    assert "Duration: 19s" in data["evidence"]
+    assert "top-secret-token-1234" not in rep
+
+    # Empty TASK_STATE_CANCELED
+    rep_c, outcome_c, _, _ = ledger.project_a2a_result(
+        {"id": "req-empty-cancel", "status": {"state": "TASK_STATE_CANCELED"}},
+        "req-empty-cancel",
+    )
+    data_c = json.loads(rep_c)
+    assert outcome_c == "failed"
+    assert data_c["summary"] == "Remote agent canceled the task without providing a reason."
+    assert "A2A state: TASK_STATE_CANCELED" in data_c["evidence"]
+
+    # Empty TASK_STATE_REJECTED
+    rep_r, outcome_r, _, _ = ledger.project_a2a_result(
+        {"id": "req-empty-reject", "status": {"state": "TASK_STATE_REJECTED"}},
+        "req-empty-reject",
+    )
+    data_r = json.loads(rep_r)
+    assert outcome_r == "failed"
+    assert data_r["summary"] == "Remote agent rejected the task without providing a reason."
+    assert "A2A state: TASK_STATE_REJECTED" in data_r["evidence"]
+
+
+def test_empty_failed_push_webhook_keeps_duplicate_retry_deterministic(tmp_path):
+    lg = ledger.Ledger(tmp_path)
+    req_id, _ctx, _parent, push_token, _task = lg.prepare(
+        "default",
+        "pi-sre",
+        "http://pi-sre:30142",
+        "http://127.0.0.1:8644/a2a/notifications",
+        "sess-dup-fail",
+        "Investigate alert",
+        "",
+        "",
+    )
+    lg.sent(req_id, "accepted", task_id="remote-job-42", delivery_mode="push", push_registered=True)
+    lg.update_progress(req_id, "Running diagnostics on node-2")
+
+    payload = {
+        "task": {
+            "id": "remote-job-42",
+            "contextId": req_id,
+            "status": {
+                "state": "TASK_STATE_FAILED",
+                "timestamp": "2026-12-31T15:47:19Z",
+            },
+        }
+    }
+    body = json.dumps(payload).encode("utf-8")
+
+    status1, accepted_id = lg.receive(body, token=push_token)
+    assert status1 == "accepted"
+    assert accepted_id == req_id
+
+    row = lg.get_request(req_id)
+    assert row is not None
+    report = json.loads(row["report"])
+    assert report["summary"] == "Remote agent reported task failure without an error message."
+    assert "A2A state: TASK_STATE_FAILED" in report["evidence"]
+    assert "Received via: push callback" in report["evidence"]
+    assert "Remote task ID: remote-job-42" in report["evidence"]
+    assert "Last progress: Running diagnostics on node-2" in report["evidence"]
+
+    # Identical retry arriving later must still return 'duplicate' (never 409 Conflict).
+    status2, dup_id = lg.receive(body, token=push_token)
+    assert status2 == "duplicate"
+    assert dup_id is None
+
+
+def test_transport_preserves_http_and_jsonrpc_error_details(monkeypatch):
+    def fake_discover(client, base_url):
+        return (
+            "http://127.0.0.1:9920/a2a",
+            None,
+            {"push_notifications": False, "protocol_version": "1.0"},
+        )
+
+    monkeypatch.setattr(discovery, "discover_card", fake_discover)
+
+    # 1. HTTP 400 with JSON error body surfaces clean detail in rejected SendOutcome.
+    def handler_400(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={"error": {"message": "Invalid task parameters: missing field"}},
+        )
+
+    monkeypatch.setattr(
+        discovery,
+        "client",
+        lambda bearer=None, timeout=15.0: httpx.Client(transport=httpx.MockTransport(handler_400)),
+    )
+    out = transport.send_message(
+        "http://127.0.0.1:9920",
+        "secret-tok-1234",
+        message_id="m1",
+        context_id="c1",
+        task_text="Check health",
+    )
+    assert out.kind == "rejected"
+    assert "HTTP 400" in out.error
+    assert "Invalid task parameters: missing field" in out.error
+
+    # 2. JSON-RPC -32603 raises SendMessageError with code & message (not swallowed).
+    def handler_rpc_err(request: httpx.Request) -> httpx.Response:
+        req_body = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(
+            200,
+            json={
+                "jsonrpc": "2.0",
+                "id": req_body["id"],
+                "error": {"code": -32603, "message": "Worker pool saturated"},
+            },
+        )
+
+    monkeypatch.setattr(
+        discovery,
+        "client",
+        lambda bearer=None, timeout=15.0: httpx.Client(
+            transport=httpx.MockTransport(handler_rpc_err)
+        ),
+    )
+    with pytest.raises(transport.SendMessageError) as exc_info:
+        transport.send_message(
+            "http://127.0.0.1:9920",
+            "secret-tok-1234",
+            message_id="m2",
+            context_id="c2",
+            task_text="Check health",
+        )
+    assert exc_info.value.code == -32603
+    assert "Worker pool saturated" in str(exc_info.value)
+
+    # 3. HTTP 502 with error detail raises SendMessageError preserving status & detail.
+    def handler_502(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, json={"detail": "Upstream gateway unavailable"})
+
+    monkeypatch.setattr(
+        discovery,
+        "client",
+        lambda bearer=None, timeout=15.0: httpx.Client(transport=httpx.MockTransport(handler_502)),
+    )
+    with pytest.raises(transport.SendMessageError) as exc_502:
+        transport.send_message(
+            "http://127.0.0.1:9920",
+            "secret-tok-1234",
+            message_id="m3",
+            context_id="c3",
+            task_text="Check health",
+        )
+    assert exc_502.value.http_status == 502
+    assert "HTTP 502" in str(exc_502.value)
+    assert "Upstream gateway unavailable" in str(exc_502.value)
+
+    # 4. describe_error formats timeouts, connect errors, and scrubs bearer secrets.
+    assert "Timed out waiting for remote agent after 300s (ReadTimeout)." == (
+        transport.describe_error(httpx.ReadTimeout("timed out"), timeout=300.0)
+    )
+    assert "connection refused or unreachable" in transport.describe_error(
+        httpx.ConnectError("failed")
+    )
+    scrubbed = transport.describe_error(
+        transport.SendMessageError("Failed with secret-tok-1234"),
+        secret_to_scrub="secret-tok-1234",
+    )
+    assert "secret-tok-1234" not in scrubbed
+    assert "[REDACTED]" in scrubbed
+
+
+def test_background_send_failure_reports_real_error_detail(api, hermes_env, monkeypatch):
+    client = TestClient(make_app(api))
+    rev = client.get("/api/plugins/wing/a2a/v1/config").json()["revision"]
+    assert (
+        client.put(
+            "/api/plugins/wing/a2a/v1/config",
+            json={
+                "revision": rev,
+                "callback_base_url": "",
+                "agents": [
+                    {
+                        "agent": "slow-fail-peer",
+                        "url": "http://127.0.0.1:9930",
+                        "allowed_profiles": ["default"],
+                    }
+                ],
+            },
+        ).status_code
+        == 200
+    )
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    delivered = []
+    monkeypatch.setattr(delivery, "submit", lambda home, row: delivered.append(dict(row)))
+
+    def slow_failing_send(base_url, bearer, *, message_id, context_id, task_text, **kwargs):
+        time.sleep(0.15)
+        raise transport.SendMessageError(
+            "Remote agent error (-32603): Model runner crashed with OOM",
+            code=-32603,
+        )
+
+    monkeypatch.setattr(transport, "send_message", slow_failing_send)
+
+    hb = broker.HostBroker(
+        default_home=hermes_env,
+        port=port,
+        is_gateway_fn=lambda: True,
+        ack_wait=0.05,
+    )
+    hb.start()
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not broker.receiver_status(hermes_env).get("ready"):
+            time.sleep(0.03)
+
+        resp = broker.call_broker(
+            hermes_env,
+            {
+                "action": "dispatch",
+                "origin_profile": "default",
+                "session_id": "sess-bg-fail",
+                "agent": "slow-fail-peer",
+                "task": "Run heavy job",
+            },
+        )
+        assert resp["status"] == "accepted"
+
+        deadline = time.monotonic() + 5
+        while not delivered and time.monotonic() < deadline:
+            time.sleep(0.03)
+        assert len(delivered) == 1
+        report = json.loads(delivered[0]["report"])
+        assert report["outcome"] == "failed"
+        assert "Model runner crashed with OOM" in report["summary"]
+    finally:
+        hb.stop()

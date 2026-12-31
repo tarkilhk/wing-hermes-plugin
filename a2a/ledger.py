@@ -5,17 +5,21 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets as py_secrets
 import sqlite3
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from . import hermes_bridge
+
+log = logging.getLogger(__name__)
 
 LIFETIME = 24 * 60 * 60
 _MAX_REPORT_BYTES = 8192
@@ -246,6 +250,63 @@ def _extract_prose_from_parts(payload: Any) -> str:
     return hermes_bridge.extract_text({"parts": non_uri_parts}).strip()
 
 
+_ERROR_FIELD_KEYS = (
+    "message",
+    "error_message",
+    "errorMessage",
+    "error",
+    "reason",
+    "failure_reason",
+    "failureReason",
+    "detail",
+    "details",
+    "description",
+    "summary",
+)
+_AGENT_ROLES = frozenset({"role_agent", "agent", "assistant"})
+
+
+def _extract_error_text(value: Any, *, depth: int = 0) -> str:
+    """Extract a clean human-readable error message from a string or structured error dict."""
+    if depth > 4 or value is None:
+        return ""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        pieces = [_extract_error_text(item, depth=depth + 1) for item in value[:5]]
+        joined = "; ".join(p for p in pieces if p)
+        return joined.strip()
+    if not isinstance(value, dict):
+        return ""
+
+    code_val = value.get("code")
+    if code_val is None:
+        code_val = value.get("status_code") or value.get("http_status")
+    code_str = (
+        str(code_val).strip()
+        if isinstance(code_val, (int, str))
+        and not isinstance(code_val, bool)
+        and str(code_val).strip()
+        else ""
+    )
+
+    found = ""
+    for key in _ERROR_FIELD_KEYS:
+        if key not in value:
+            continue
+        candidate = _extract_error_text(value.get(key), depth=depth + 1)
+        if candidate:
+            found = candidate
+            break
+    if found:
+        if code_str and code_str not in found:
+            return f"{found} (code {code_str})"
+        return found
+    if code_str:
+        return f"Error code {code_str}"
+    return ""
+
+
 def _extract_structured_data_part(message: Any) -> dict[str, Any] | None:
     if not isinstance(message, dict):
         return None
@@ -258,7 +319,128 @@ def _extract_structured_data_part(message: Any) -> dict[str, Any] | None:
     data = part["data"]
     if isinstance(data.get("summary"), str) and data["summary"].strip():
         return data
+    extracted = _extract_error_text(data)
+    if extracted:
+        normalized = dict(data)
+        normalized["summary"] = extracted
+        return normalized
     return None
+
+
+def _extract_message_text(message: Any) -> str:
+    """Extract readable text from an A2A Message dict, plain string, or simplified error object."""
+    if isinstance(message, str):
+        return message.strip()
+    if not isinstance(message, dict):
+        return ""
+    prose = _extract_prose_from_parts(message)
+    if prose:
+        return prose
+    for key in ("text", "content"):
+        raw = message.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return _extract_error_text(message)
+
+
+def _extract_failure_fallback_text(
+    inner: dict[str, Any],
+    status_obj: dict[str, Any] | None,
+) -> str:
+    """Extract failure details from alternate A2A fields (error/reason/metadata/history)."""
+    candidates: list[Any] = []
+    if isinstance(status_obj, dict):
+        for key in (
+            "error",
+            "reason",
+            "failure_reason",
+            "failureReason",
+            "detail",
+            "details",
+            "errorMessage",
+            "error_message",
+            "description",
+        ):
+            if key in status_obj:
+                candidates.append(status_obj.get(key))
+        if isinstance(status_obj.get("metadata"), dict):
+            candidates.append(status_obj["metadata"])
+    for key in (
+        "error",
+        "reason",
+        "failure_reason",
+        "failureReason",
+        "detail",
+        "details",
+        "errorMessage",
+        "error_message",
+    ):
+        if key in inner:
+            candidates.append(inner.get(key))
+    if isinstance(inner.get("metadata"), dict):
+        candidates.append(inner["metadata"])
+    for candidate in candidates:
+        text = _extract_error_text(candidate)
+        if text:
+            return text
+
+    history = inner.get("history")
+    if isinstance(history, list):
+        for item in reversed(history):
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "").strip().lower()
+            if role not in _AGENT_ROLES:
+                continue
+            structured = _extract_structured_data_part(item)
+            if structured is not None:
+                return str(structured.get("summary") or "").strip()
+            text = _extract_message_text(item)
+            if text:
+                return text
+    return ""
+
+
+def _parse_iso_timestamp(value: Any) -> float | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _format_elapsed(seconds: float) -> str:
+    if seconds < 1:
+        return "<1s"
+    total = int(round(seconds))
+    if total < 60:
+        return f"{total}s"
+    minutes, rem_s = divmod(total, 60)
+    if minutes < 60:
+        return f"{minutes}m {rem_s}s" if rem_s else f"{minutes}m"
+    hours, rem_m = divmod(minutes, 60)
+    return f"{hours}h {rem_m}m" if rem_m else f"{hours}h"
+
+
+def _default_summary_for(outcome: str, state: str) -> str:
+    if outcome == "needs_input":
+        if state == hermes_bridge.STATE_AUTH_REQUIRED:
+            return "Remote agent requested authentication."
+        return "Remote agent requested additional input."
+    if outcome == "failed":
+        if state == hermes_bridge.STATE_CANCELED:
+            return "Remote agent canceled the task without providing a reason."
+        if state == hermes_bridge.STATE_REJECTED:
+            return "Remote agent rejected the task without providing a reason."
+        return "Remote agent reported task failure without an error message."
+    return "Remote agent completed."
 
 
 def _build_bounded_report(
@@ -268,14 +450,9 @@ def _build_bounded_report(
     summary: str,
     evidence: list[str],
     question: str | None = None,
+    state: str = "",
 ) -> tuple[str, str, str | None]:
-    clean_summary = summary.strip() or (
-        "Remote agent requested additional input."
-        if outcome == "needs_input"
-        else "Remote agent task failed."
-        if outcome == "failed"
-        else "Remote agent completed."
-    )
+    clean_summary = summary.strip() or _default_summary_for(outcome, state)
     clean_question = (question.strip()[:500] if isinstance(question, str) else "") or None
     if outcome == "needs_input" and not clean_question:
         clean_question = clean_summary[:500]
@@ -323,6 +500,7 @@ def project_a2a_result(
     request_id: str,
     *,
     secret_to_scrub: str | None = None,
+    diagnostics: dict[str, Any] | None = None,
 ) -> tuple[str, str, str, str | None]:
     """Project a standard A2A Task, statusUpdate, or Message onto Wing's chat report JSON."""
     if not isinstance(payload, dict):
@@ -337,18 +515,20 @@ def project_a2a_result(
         inner = payload["message"]
 
     status_obj = inner.get("status") if isinstance(inner.get("status"), dict) else None
+    state = ""
+    raw_status_message: Any = None
     if status_obj is not None:
         state = hermes_bridge.normalize_state(status_obj.get("state"))
         outcome = _OUTCOME_MAP.get(state)
         if outcome is None:
             raise ValueError(f"Non-deliverable A2A state: {status_obj.get('state')}")
-        status_message = (
-            status_obj.get("message") if isinstance(status_obj.get("message"), dict) else None
-        )
+        raw_status_message = status_obj.get("message")
+        status_message = raw_status_message if isinstance(raw_status_message, dict) else None
         artifacts = inner.get("artifacts") if isinstance(inner.get("artifacts"), list) else []
     elif isinstance(inner.get("parts"), list):
         outcome = "completed"
         status_message = inner
+        raw_status_message = inner
         artifacts = []
     else:
         raise ValueError("Unrecognized A2A payload.")
@@ -358,15 +538,20 @@ def project_a2a_result(
     seen_evidence: set[str] = set()
     question: str | None = None
 
+    def _add_evidence(item: str) -> None:
+        cleaned = item.strip()
+        if cleaned and cleaned not in seen_evidence and len(evidence) < _MAX_EVIDENCE_ITEMS:
+            seen_evidence.add(cleaned)
+            evidence.append(cleaned)
+
     structured = _extract_structured_data_part(status_message)
     if structured is not None:
         summary = str(structured.get("summary") or "").strip()
         raw_ev = structured.get("evidence")
         if isinstance(raw_ev, list):
             for item in raw_ev:
-                if isinstance(item, str) and item.strip() and item.strip() not in seen_evidence:
-                    seen_evidence.add(item.strip())
-                    evidence.append(item.strip())
+                if isinstance(item, str):
+                    _add_evidence(item)
         if isinstance(structured.get("question"), str) and structured["question"].strip():
             question = structured["question"].strip()
     else:
@@ -380,15 +565,62 @@ def project_a2a_result(
             if art_text and art_text not in seen_blocks:
                 seen_blocks.add(art_text)
                 text_blocks.append(art_text)
-        if status_message is not None:
-            _collect_evidence_from_parts(status_message.get("parts"), evidence, seen_evidence)
-            msg_text = _extract_prose_from_parts(status_message)
+        if raw_status_message is not None:
+            if isinstance(raw_status_message, dict):
+                _collect_evidence_from_parts(
+                    raw_status_message.get("parts"), evidence, seen_evidence
+                )
+            msg_text = _extract_message_text(raw_status_message)
             if outcome == "needs_input" and msg_text:
                 question = msg_text
             if msg_text and msg_text not in seen_blocks:
                 seen_blocks.add(msg_text)
                 text_blocks.append(msg_text)
         summary = "\n\n".join(text_blocks).strip()
+
+    if not summary:
+        fallback_text = _extract_failure_fallback_text(inner, status_obj)
+        if fallback_text:
+            summary = hermes_bridge.redact_outbound(fallback_text)
+
+    synthesized_summary = not bool(summary.strip())
+
+    if outcome == "failed":
+        diag = diagnostics if isinstance(diagnostics, dict) else {}
+        remote_task_id = str(
+            diag.get("remote_task_id") or inner.get("id") or inner.get("taskId") or ""
+        ).strip()
+        if state and (synthesized_summary or state != hermes_bridge.STATE_FAILED):
+            _add_evidence(f"A2A state: {state}")
+        source = str(diag.get("source") or "").strip()
+        if synthesized_summary and source:
+            _add_evidence(f"Received via: {source}")
+        if remote_task_id and remote_task_id != request_id:
+            _add_evidence(f"Remote task ID: {remote_task_id}")
+        last_progress = str(diag.get("last_status_text") or "").strip()
+        if last_progress and last_progress not in summary:
+            _add_evidence(f"Last progress: {hermes_bridge.redact_outbound(last_progress)}")
+        last_poll_error = str(diag.get("last_poll_error") or "").strip()
+        if last_poll_error and last_poll_error not in summary:
+            _add_evidence(f"Last poll error: {hermes_bridge.redact_outbound(last_poll_error)}")
+        if synthesized_summary:
+            elapsed: float | None = None
+            raw_elapsed = diag.get("elapsed_seconds")
+            if isinstance(raw_elapsed, (int, float)) and raw_elapsed >= 0:
+                elapsed = float(raw_elapsed)
+            else:
+                created_at = diag.get("created_at")
+                status_ts = (
+                    _parse_iso_timestamp(status_obj.get("timestamp"))
+                    if isinstance(status_obj, dict)
+                    else None
+                )
+                if isinstance(created_at, (int, float)) and status_ts is not None:
+                    diff = status_ts - float(created_at)
+                    if 0 <= diff <= LIFETIME * 2:
+                        elapsed = diff
+            if elapsed is not None:
+                _add_evidence(f"Duration: {_format_elapsed(elapsed)}")
 
     if secret_to_scrub and secret_to_scrub.strip():
         needle = secret_to_scrub.strip()
@@ -403,8 +635,28 @@ def project_a2a_result(
         summary=summary,
         evidence=evidence,
         question=question,
+        state=state,
     )
     return report, outcome, summary_preview, final_question
+
+
+def _payload_shape_hint(payload: Any) -> str:
+    """Return non-sensitive top-level and status key names for operator diagnostics."""
+    if not isinstance(payload, dict):
+        return type(payload).__name__
+    inner = payload
+    wrapper = ""
+    if isinstance(payload.get("task"), dict):
+        wrapper = "task"
+        inner = payload["task"]
+    elif isinstance(payload.get("statusUpdate"), dict):
+        wrapper = "statusUpdate"
+        inner = payload["statusUpdate"]
+    keys = sorted(str(k) for k in inner.keys())[:10]
+    status = inner.get("status")
+    status_keys = sorted(str(k) for k in status.keys())[:10] if isinstance(status, dict) else []
+    prefix = f"{wrapper}." if wrapper else ""
+    return f"{prefix}keys={keys} status_keys={status_keys}"
 
 
 def _extract_event_envelope(event: Any) -> tuple[str, str, str, str, str, dict[str, Any]]:
@@ -713,11 +965,9 @@ class Ledger:
         task_id: str | None = None,
         remote_context_id: str | None = None,
         secret_to_scrub: str | None = None,
+        source: str | None = None,
     ) -> bool:
         """Idempotently commit a terminal or needs_input A2A payload into the ledger."""
-        report, outcome, summary_preview, question = project_a2a_result(
-            payload, key, secret_to_scrub=secret_to_scrub
-        )
         now_int = int(time.time())
         with self.open() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -728,6 +978,22 @@ class Ledger:
                 return False
             if row["delivery_status"] not in ("accepted", "uncertain"):
                 return False
+            elapsed_seconds = (
+                max(0, now_int - int(row["created_at"])) if row["created_at"] else None
+            )
+            diagnostics: dict[str, Any] = {
+                "source": source or "",
+                "remote_task_id": task_id or row["task_id"] or "",
+                "last_status_text": row["status_text"] or "",
+                "last_poll_error": row["poll_error"] or "",
+                "elapsed_seconds": elapsed_seconds,
+            }
+            report, outcome, summary_preview, question = project_a2a_result(
+                payload,
+                key,
+                secret_to_scrub=secret_to_scrub,
+                diagnostics=diagnostics,
+            )
             db.execute(
                 """UPDATE requests
                    SET report=?, report_hash=?, report_outcome=?,
@@ -750,9 +1016,19 @@ class Ledger:
                     key,
                 ),
             )
+            if outcome == "failed":
+                log.warning(
+                    "A2A task failed agent=%s request=%s remote_task=%s source=%s summary=%r shape=%s",
+                    row["agent"],
+                    key,
+                    task_id or row["task_id"] or "",
+                    source or "unknown",
+                    summary_preview,
+                    _payload_shape_hint(payload),
+                )
             return True
 
-    def record_failure(self, key: str, message: str) -> bool:
+    def record_failure(self, key: str, message: str, *, source: str | None = None) -> bool:
         """Record a transport/background failure as a failed report so the chat is notified."""
         return self.record_result(
             key,
@@ -764,6 +1040,7 @@ class Ledger:
                     "message": hermes_bridge.text_message(hermes_bridge.ROLE_AGENT, message),
                 },
             },
+            source=source,
         )
 
     def receive(
@@ -863,11 +1140,18 @@ class Ledger:
                 raise Refusal(400)
 
             event_with_artifacts = _attach_stored_artifacts(event, row["artifacts_json"])
+            diagnostics: dict[str, Any] = {
+                "source": "push callback",
+                "remote_task_id": task_id or row["task_id"] or "",
+                "last_status_text": row["status_text"] or "",
+                "created_at": row["created_at"],
+            }
             try:
                 report, outcome, summary_preview, question = project_a2a_result(
                     event_with_artifacts,
                     row["id"],
                     secret_to_scrub=secret,
+                    diagnostics=diagnostics,
                 )
             except (KeyError, TypeError, ValueError, RecursionError):
                 raise Refusal(400) from None
@@ -902,6 +1186,16 @@ class Ledger:
                     row["id"],
                 ),
             )
+            if outcome == "failed":
+                log.warning(
+                    "A2A push failed agent=%s request=%s remote_task=%s state=%s summary=%r shape=%s",
+                    row["agent"],
+                    row["id"],
+                    task_id or row["task_id"] or "",
+                    state,
+                    summary_preview,
+                    _payload_shape_hint(event),
+                )
             return "accepted", row["id"]
 
     def cancel(

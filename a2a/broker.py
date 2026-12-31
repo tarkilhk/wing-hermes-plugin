@@ -368,7 +368,12 @@ class HostBroker:
                             "Remote agent was removed or its URL changed; "
                             "stopped polling previous endpoint."
                         )
-                        if await asyncio.to_thread(self.ledger.record_failure, request_id, msg):
+                        if await asyncio.to_thread(
+                            self.ledger.record_failure,
+                            request_id,
+                            msg,
+                            source="status poll (GetTask)",
+                        ):
                             self.wake(request_id)
                         return
                     try:
@@ -386,7 +391,10 @@ class HostBroker:
                                 "A2A definitive GetTask failure for %s: %s", request_id, exc
                             )
                             if await asyncio.to_thread(
-                                self.ledger.record_failure, request_id, str(exc)
+                                self.ledger.record_failure,
+                                request_id,
+                                str(exc),
+                                source="status poll (GetTask)",
                             ):
                                 self.wake(request_id)
                             return
@@ -412,20 +420,23 @@ class HostBroker:
                         log.debug(
                             "A2A GetTask poll error for %s (%s)", request_id, type(exc).__name__
                         )
+                        err_msg = transport.describe_error(
+                            exc, timeout=15.0, secret_to_scrub=bearer
+                        )
                         if consecutive_errors >= _MAX_CONSECUTIVE_POLL_ERRORS:
                             await asyncio.to_thread(
                                 self.ledger.record_poll_tick,
                                 request_id,
                                 poll_state="paused",
                                 poll_error=(
-                                    f"Paused after {_MAX_CONSECUTIVE_POLL_ERRORS} connection errors."
+                                    f"Paused after {_MAX_CONSECUTIVE_POLL_ERRORS} errors: {err_msg}"
                                 ),
                             )
                             return
                         await asyncio.to_thread(
                             self.ledger.record_poll_tick,
                             request_id,
-                            poll_error=f"Check failed ({type(exc).__name__}).",
+                            poll_error=err_msg,
                         )
                         continue
 
@@ -444,6 +455,7 @@ class HostBroker:
                                 task_obj.get("contextId") or row.get("remote_context_id") or ""
                             ),
                             secret_to_scrub=bearer,
+                            source="status poll (GetTask)",
                         )
                         if committed:
                             self.wake(request_id)
@@ -890,7 +902,7 @@ class HostBroker:
         except transport.GetTaskError as exc:
             if exc.definitive:
                 self._cancel_poll(key)
-                if self.ledger.record_failure(key, str(exc)):
+                if self.ledger.record_failure(key, str(exc), source="manual status check"):
                     self.wake(key)
                 return {
                     "request_id": key,
@@ -905,7 +917,7 @@ class HostBroker:
                 "last_checked_at": checked_at,
             }
         except Exception as exc:
-            msg = f"Could not reach remote agent ({type(exc).__name__})."
+            msg = transport.describe_error(exc, timeout=15.0, secret_to_scrub=bearer)
             checked_at = self.ledger.record_poll_tick(key, poll_error=msg)
             return {"error": msg, "last_checked_at": checked_at}
 
@@ -923,6 +935,7 @@ class HostBroker:
                     task_obj.get("contextId") or row.get("remote_context_id") or ""
                 ),
                 secret_to_scrub=bearer,
+                source="manual status check",
             )
             if committed:
                 self.wake(key)
@@ -1070,15 +1083,18 @@ class HostBroker:
             if row_now is None or row_now["delivery_status"] not in ("accepted", "uncertain"):
                 return
             if "discovery_error" in holder:
-                if self.ledger.record_failure(key, holder["discovery_error"]):
+                if self.ledger.record_failure(
+                    key, holder["discovery_error"], source="background dispatch"
+                ):
                     self.wake(key)
                 return
             if "error" in holder:
                 exc = holder["error"]
-                log.warning("Background A2A send failed %s (%s)", key, type(exc).__name__)
-                if self.ledger.record_failure(
-                    key, f"Remote agent call failed ({type(exc).__name__})."
-                ):
+                detail = transport.describe_error(exc, timeout=timeout, secret_to_scrub=bearer)
+                log.warning(
+                    "Background A2A send failed %s (%s): %s", key, type(exc).__name__, detail
+                )
+                if self.ledger.record_failure(key, detail, source="background dispatch"):
                     self.wake(key)
                 return
             outcome: transport.SendOutcome = holder["outcome"]
@@ -1119,13 +1135,20 @@ class HostBroker:
                 self.ledger.sent(key, "rejected")
                 return {"error": holder["discovery_error"]}
             final_status = self.ledger.sent(key, "uncertain")
-            return {"request_id": key, "status": final_status}
+            self.ledger.record_poll_tick(key, poll_error=holder["discovery_error"])
+            return {
+                "request_id": key,
+                "status": final_status,
+                "error_detail": holder["discovery_error"],
+            }
 
         if "error" in holder:
             exc = holder["error"]
-            log.warning("Unconfirmed A2A send %s (%s)", key, type(exc).__name__)
+            detail = transport.describe_error(exc, timeout=timeout, secret_to_scrub=bearer)
+            log.warning("Unconfirmed A2A send %s (%s): %s", key, type(exc).__name__, detail)
             final_status = self.ledger.sent(key, "uncertain")
-            return {"request_id": key, "status": final_status}
+            self.ledger.record_poll_tick(key, poll_error=detail)
+            return {"request_id": key, "status": final_status, "error_detail": detail}
 
         outcome = holder["outcome"]
         return self._apply_send_outcome(
@@ -1151,7 +1174,9 @@ class HostBroker:
         if outcome.kind == "rejected":
             if background:
                 if self.ledger.record_failure(
-                    key, outcome.error or "Remote agent rejected the task."
+                    key,
+                    outcome.error or "Remote agent rejected the task.",
+                    source="background dispatch",
                 ):
                     self.wake(key)
                 return {"request_id": key, "status": "accepted"}
@@ -1179,6 +1204,7 @@ class HostBroker:
                 task_id=outcome.task_id,
                 remote_context_id=outcome.context_id or None,
                 secret_to_scrub=bearer,
+                source="SendMessage response",
             ):
                 self.wake(key)
             return {"request_id": key, "status": "accepted", "delivery_mode": "sync"}
