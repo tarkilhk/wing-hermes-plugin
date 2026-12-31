@@ -14,9 +14,11 @@ can chat and make GPT Live calls without the plugin.
   remaining quota and credits changed for supported providers. The plugin
   collects samples separately for each profile.
 - **Async A2A remote agents.** Delegate long-running tasks from allowed
-  profiles to trusted external A2A v1.0 push agents and receive signed reports
-  back in the originating chat. Manage remote agents from **Bots → Remote** in
-  Wing or **Settings → Plugins → Wing Companion** in Hermes Desktop.
+  profiles to trusted external A2A v1.0 (or v0.3) agents and receive reports
+  back in the originating chat. Unified with Hermes's native `a2a_agents`
+  config, working out of the box via bounded `GetTask` polling (or optional
+  instant push callbacks) and managed from **Bots → Remote** in Wing or
+  **Settings → Plugins → Wing Companion** in Hermes Desktop.
 
 ![Email draft card in Wing using fictional example.com addresses](docs/email-draft-preview.png)
 
@@ -62,21 +64,25 @@ Revising a draft keeps earlier versions intact. Only your mail app sends email.
 
 ## Delegate to a remote A2A agent
 
-Async remote agents are opt-in and hosted by a single supervised broker on the
-`default` profile:
+Async remote agents are opt-in, unified with Hermes's native `a2a_agents`
+config, and coordinated by a single supervised broker on the `default` profile:
 
-1. Configure the server's **Callback base URL** once on `default` (in Wing
-   under **Hermes administration → Agent plugins → Wing Companion**, or in
-   Hermes Desktop under **Settings → Plugins → Wing Companion**) and route
-   `/a2a/notifications` to the local callback listener (`127.0.0.1:8644` by
-   default, or `HERMES_A2A_BIND` / `HERMES_A2A_PORT`).
-2. Add trusted A2A v1.0 push agents from **Bots → Remote** in Wing (or the
-   Desktop plugin settings), test each agent's Agent Card, store its write-only
-   shared secret (kept in `default`'s `.env`), and choose which local profiles
-   may delegate to it.
+1. Add trusted A2A v1.0 (or v0.3) agents from **Bots → Remote** in Wing (or
+   **Settings → Plugins → Wing Companion** in Hermes Desktop). Test each
+   agent's Agent Card and `GetTask` capability probe before saving, set an
+   optional write-only bearer token (stored in `default`'s `.env`;
+   unauthenticated/loopback peers need no token), and choose which local
+   profiles may delegate to it.
+2. **Works out of the box with polling — optional instant push:** Delegations
+   complete automatically via bounded `GetTask` polling (with on-demand manual
+   **Check now** and `CancelTask`). To enable **Instant push** callbacks for
+   push-capable peers, configure the optional **Callback base URL** once on
+   `default` and route `/a2a/notifications` to the local listener
+   (`127.0.0.1:8644` by default, or `HERMES_A2A_BIND` / `HERMES_A2A_PORT`).
 3. Enable the `wing_a2a` toolset in each allowed profile. In a direct chat,
    Hermes uses `delegate_async` (guided by `wing:async`) to send the task and
-   returns immediately; signed replies arrive automatically in that same chat.
+   returns immediately; completed reports arrive automatically in that same
+   chat, and agents can be renamed atomically from their detail screen.
 
 <p align="center">
   <img src="docs/remote-agents-preview.png" width="44%" alt="Bots Remote tab in Wing showing Receiver ready and configured external A2A agents">

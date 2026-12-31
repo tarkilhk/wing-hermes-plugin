@@ -3,17 +3,34 @@
 User-facing changes for Wing Companion (`wing`). Published archives and catalog
 entries are attached to [GitHub Releases](https://github.com/tarkilhk/wing-hermes-plugin/releases).
 
+## [0.8.0] - 2026-12-31
+
+### Added
+
+- **Atomic remote agent rename (`POST /a2a/v1/agents/{agent}/rename`).**
+  Atomically renames a configured remote agent using CAS `revision`, migrating
+  its `.env` bearer token (or preserving a custom native auth reference),
+  cached Agent Card, custom avatar, and delegation ledger history.
+- Updated [README](README.md), [catalog.yaml](catalog.yaml), and
+  [PLUGIN_REFERENCE.md](docs/PLUGIN_REFERENCE.md) for unified `a2a_agents`,
+  standard A2A v1.0 + v0.3 fallback, zero-setup bounded polling, manual check,
+  `CancelTask`, and atomic rename.
+
 ## [0.7.2] - 2026-12-31
 
-### Documentation and release metadata
+### Added
 
-- Added **Async A2A remote agents** documentation across [README](README.md)
-  and the [plugin reference](docs/PLUGIN_REFERENCE.md), covering host broker
-  setup, dashboard API routes, `delegate_async` admission rules, signed
-  callbacks, write-only `.env` secrets, and Hermes Desktop UI parity.
-- Added this changelog and included it in the packaged release archive.
-- Updated [development instructions](docs/DEVELOPMENT.md) to match CI lint
-  targets (`a2a` and `quota_history.py`).
+- **Standard A2A v1.0 with v0.3 fallback, unified `a2a_agents`, bounded polling,
+  manual check, and cancellation.** Unified Wing's remote peer registry with
+  Hermes's native `a2a_agents` config, supported optional bearer tokens
+  (including unauthenticated/loopback peers), added bounded `GetTask`
+  auto-check polling so remote agents work without configuring a Callback base
+  URL, added zero-cost `GetTask` capability probes on `/a2a/v1/agents/test`,
+  and added `POST /a2a/v1/requests/{request_id}/check` and
+  `POST /a2a/v1/requests/{request_id}/cancel` (`CancelTask`).
+- Added Remote A2A agent documentation, previews, and this changelog across
+  [README](README.md), [PLUGIN_REFERENCE.md](docs/PLUGIN_REFERENCE.md),
+  [DEVELOPMENT.md](docs/DEVELOPMENT.md), and the packaged release archive.
 
 ## [0.7.1] - 2026-12-30
 
