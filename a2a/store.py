@@ -1017,6 +1017,31 @@ def prune_cards_unlocked(keep_agents: set[str], default_home: Path | None = None
     )
 
 
+def rename_card_unlocked(
+    old_agent: str,
+    new_agent: str,
+    default_home: Path | None = None,
+) -> None:
+    """Move a cached Agent Card from old_agent to new_agent. Caller must hold config_lock."""
+    old_name = validate_agent_name(old_agent)
+    new_name = validate_agent_name(new_agent)
+    if old_name == new_name:
+        return
+    path = cards_path(default_home)
+    if not path.is_file():
+        return
+    cards = _read_cards_unlocked(default_home)
+    card = cards.pop(old_name, None)
+    if card is None:
+        return
+    cards[new_name] = card
+    _atomic_write_text(
+        path,
+        json.dumps(cards, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        mode=0o600,
+    )
+
+
 def _wing_installed_in_home(profile_home: Path) -> bool:
     if (profile_home / "plugins" / PLUGIN).is_dir():
         return True

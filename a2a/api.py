@@ -522,6 +522,159 @@ def test_agent_connection(body: dict[str, Any]):
     }
 
 
+@router.post("/agents/{agent}/rename")
+def rename_agent(agent: str, body: dict[str, Any]):
+    """Atomically rename a configured remote agent, migrating secret, card, avatar, and ledger."""
+    global ledger_module
+    _require_default_profile()
+    _require(isinstance(body, dict), "Invalid rename payload.")
+    try:
+        old_name = store.validate_agent_name(agent)
+        new_name = store.validate_agent_name(body.get("new_name"))
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+
+    _require(new_name != old_name, "Choose a different remote agent name.")
+    default_home = store.default_hermes_home()
+
+    with store.config_lock(default_home):
+        store_handle, cas_version, raw_config, previous = _build_host_snapshot(default_home)
+        _require(
+            body.get("revision") == previous["revision"],
+            "Settings changed. Reload before saving.",
+        )
+
+        prev_by_name = {row["agent"]: row for row in previous["agents"]}
+        if old_name not in prev_by_name:
+            raise HTTPException(404, f"Unknown remote agent '{old_name}'.")
+        _require(new_name not in prev_by_name, f"Remote agent '{new_name}' already exists.")
+
+        old_env_key = store.env_var_for_agent(old_name)
+        new_env_key = store.env_var_for_agent(new_name)
+        other_env_keys = {
+            store.env_var_for_agent(name) for name in prev_by_name if name != old_name
+        }
+        _require(
+            new_env_key not in other_env_keys,
+            "Choose a distinct agent name for separate secrets.",
+        )
+
+        existing_native = raw_config.get(store.A2A_AGENTS_KEY)
+        native_map = dict(existing_native) if isinstance(existing_native, dict) else {}
+        env_map = store.load_default_env(default_home)
+        old_native_entry = (
+            dict(native_map[old_name]) if isinstance(native_map.get(old_name), dict) else None
+        )
+
+        env_writes: dict[str, str] = {}
+        env_removals: set[str] = set()
+        token_written: set[str] = set()
+        preserved_auth_refs: dict[str, str] = {}
+
+        # Preserve pre-existing native auth refs for unchanged peers.
+        for agent_name, entry in native_map.items():
+            if agent_name == old_name or not isinstance(entry, dict):
+                continue
+            auth = entry.get("auth")
+            if isinstance(auth, dict) and isinstance(auth.get("token"), str):
+                tok_ref = auth["token"].strip()
+                if store._ENV_REF_RE.fullmatch(tok_ref):
+                    preserved_auth_refs[agent_name] = tok_ref
+
+        # Migrate the renamed agent's auth cleanly.
+        target_row = prev_by_name[old_name]
+        old_auth = (
+            dict(old_native_entry["auth"])
+            if isinstance(old_native_entry, dict) and isinstance(old_native_entry.get("auth"), dict)
+            else None
+        )
+        old_auth_token = (
+            old_auth.get("token", "").strip()
+            if isinstance(old_auth, dict) and isinstance(old_auth.get("token"), str)
+            else ""
+        )
+        expected_old_ref = "${" + old_env_key + "}"
+        has_custom_native_ref = bool(
+            old_auth_token
+            and old_auth_token != expected_old_ref
+            and store._ENV_REF_RE.fullmatch(old_auth_token)
+        )
+        if target_row["has_secret"]:
+            if has_custom_native_ref:
+                preserved_auth_refs[new_name] = old_auth_token
+            else:
+                resolved = store._resolve_peer_secret(old_name, old_native_entry, env_map)
+                if resolved:
+                    if new_env_key != old_env_key or new_env_key not in env_map:
+                        env_writes[new_env_key] = resolved
+                    if new_env_key != old_env_key:
+                        env_removals.add(old_env_key)
+                    token_written.add(new_name)
+
+        # Build updated stored_agents and native a2a_agents with old_name -> new_name.
+        stored_agents: list[dict[str, Any]] = []
+        has_secret_map: dict[str, bool] = {}
+        renamed_native_prior = dict(native_map)
+        if old_native_entry is not None:
+            renamed_native_prior.pop(old_name, None)
+            renamed_native_prior[new_name] = old_native_entry
+
+        for row in previous["agents"]:
+            name = new_name if row["agent"] == old_name else row["agent"]
+            appearance = dict(row["appearance"])
+            stored_agents.append(
+                _stored_row(name, row["url"], list(row["allowed_profiles"]), appearance)
+            )
+            has_secret_map[name] = bool(row["has_secret"])
+
+        cards = store.read_cards(default_home)
+        if old_name in cards:
+            cards[new_name] = cards.pop(old_name)
+
+        native_a2a = store.build_native_a2a_agents(
+            stored_agents,
+            has_secret_map=has_secret_map,
+            existing_native=renamed_native_prior,
+            cards=cards,
+            token_written=token_written,
+        )
+        changes: dict[str, Any] = {
+            f"{store.A2A_SETTINGS}.callback_base_url": previous["callback_base_url"],
+            f"{store.A2A_SETTINGS}.agents": stored_agents,
+            store.A2A_AGENTS_KEY: native_a2a,
+        }
+        try:
+            store.persist_config_and_secrets(
+                store_handle,
+                cas_version,
+                changes,
+                env_writes,
+                env_removals=env_removals,
+                preserved_auth_refs=preserved_auth_refs,
+                default_home=default_home,
+            )
+        except store.StoreError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from None
+
+        store.rename_card_unlocked(old_name, new_name, default_home=default_home)
+        avatars.rename_avatar(old_name, new_name, default_home=default_home)
+
+        data_dir = store.a2a_data_dir(default_home)
+        if (data_dir / "tasks.sqlite3").is_file():
+            if ledger_module is None:
+                ledger_module = _import_sibling("ledger", optional=True)
+            if ledger_module is not None and hasattr(ledger_module, "Ledger"):
+                try:
+                    ledger_module.Ledger(data_dir).rename_agent(old_name, new_name)
+                except Exception:
+                    pass
+
+        _, _, _, updated = _build_host_snapshot(default_home)
+    updated["receiver"] = _receiver_status(default_home)
+    updated["agent"] = new_name
+    return updated
+
+
 def _sanitize_request_row(row: Any) -> dict[str, Any]:
     mapping = dict(row) if not isinstance(row, dict) else dict(row)
     cleaned: dict[str, Any] = {}

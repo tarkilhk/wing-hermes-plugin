@@ -266,3 +266,36 @@ def delete_avatar(agent: str, default_home: Path | None = None) -> bool:
                 path.unlink()
                 removed = True
     return removed
+
+
+def rename_avatar(
+    old_agent: str,
+    new_agent: str,
+    default_home: Path | None = None,
+) -> str | None:
+    """Atomically move an agent's stored avatar file to a new agent name.
+
+    Returns the SHA-256 hex digest of the moved avatar, or None if no avatar existed.
+    """
+    store = _load_store()
+    old_name = store.validate_agent_name(old_agent)
+    new_name = store.validate_agent_name(new_agent)
+    if old_name == new_name:
+        return avatar_hash_for(new_name, default_home)
+    src = _find_avatar_file(old_name, default_home)
+    if src is None:
+        return None
+    directory = avatars_dir(default_home)
+    ext = src.suffix.lower()
+    if ext not in _EXTENSIONS:
+        return None
+    dst = _safe_avatar_path(directory, new_name, ext)
+    os.replace(src, dst)
+    for other_ext in _EXTENSIONS:
+        if other_ext == ext:
+            continue
+        other = _safe_avatar_path(directory, new_name, other_ext)
+        if other.is_file():
+            with contextlib.suppress(OSError):
+                other.unlink()
+    return avatar_hash_for(new_name, default_home)

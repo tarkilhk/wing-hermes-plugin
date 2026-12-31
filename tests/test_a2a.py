@@ -1935,3 +1935,103 @@ def test_v03_card_skips_v1_round_trip_on_send_poll_and_cancel(monkeypatch):
     assert canceled is not None
     # Every RPC went directly to v0.3 with zero wasted v1.0 calls.
     assert seen_methods == ["tasks/get", "message/send", "tasks/get", "tasks/cancel"]
+
+
+def test_rename_agent_migrates_secret_card_avatar_and_ledger(api, hermes_env):
+    """POST /a2a/v1/agents/{agent}/rename atomically migrates config, .env secret,
+    cached Agent Card, custom avatar, and delegation ledger rows.
+    """
+    client = TestClient(make_app(api))
+    rev = client.get("/api/plugins/wing/a2a/v1/config").json()["revision"]
+    r = client.put(
+        "/api/plugins/wing/a2a/v1/config",
+        json={
+            "revision": rev,
+            "callback_base_url": "",
+            "agents": [
+                {
+                    "agent": "pi-rse",
+                    "url": "http://pi-sre:30142",
+                    "token": "rename-secret-token-1234",
+                    "allowed_profiles": ["default"],
+                    "appearance": {"shape": "circle", "color": "blue"},
+                }
+            ],
+        },
+    )
+    assert r.status_code == 200
+    assert "PI_RSE_A2A_BEARER=rename-secret-token-1234" in (hermes_env / ".env").read_text()
+
+    # Attach cached card, custom avatar, and a delegation ledger row under old name.
+    store.save_card(
+        "pi-rse",
+        {"name": "pi-sre", "description": "Pi coding agent", "skills": ["coding"]},
+        default_home=hermes_env,
+    )
+    av_resp = client.put(
+        "/api/plugins/wing/a2a/v1/agents/pi-rse/avatar",
+        json={"content_type": "image/png", "data_base64": base64.b64encode(PNG_BYTES).decode()},
+    )
+    assert av_resp.status_code == 200
+
+    lg = ledger.Ledger(store.a2a_data_dir(hermes_env))
+    req_id, *_ = lg.prepare(
+        "default",
+        "pi-rse",
+        "http://pi-sre:30142",
+        "",
+        "sess-ren",
+        "Fix typo check",
+        "",
+        "",
+    )
+    lg.sent(req_id, "accepted", task_id="task-ren-1", rpc_url="http://pi-sre:30142")
+
+    snap = client.get("/api/plugins/wing/a2a/v1/config").json()
+    rename_resp = client.post(
+        "/api/plugins/wing/a2a/v1/agents/pi-rse/rename",
+        json={"new_name": "pi-sre", "revision": snap["revision"]},
+    )
+    assert rename_resp.status_code == 200
+    renamed = rename_resp.json()
+    assert renamed["agent"] == "pi-sre"
+    assert [a["agent"] for a in renamed["agents"]] == ["pi-sre"]
+    agent_view = renamed["agents"][0]
+    assert agent_view["url"] == "http://pi-sre:30142"
+    assert agent_view["has_secret"] is True
+    assert agent_view["appearance"]["shape"] == "circle"
+    assert agent_view["appearance"]["color"] == "blue"
+    assert agent_view["appearance"]["avatar_hash"]
+    assert agent_view["card"]["skills"] == ["coding"]
+
+    # Secret migrated to new env key and old key removed.
+    env_text = (hermes_env / ".env").read_text()
+    assert "PI_SRE_A2A_BEARER=rename-secret-token-1234" in env_text
+    assert "PI_RSE_A2A_BEARER" not in env_text
+    assert store.load_runtime_config(hermes_env)["agents"]["pi-sre"]["secret"] == (
+        "rename-secret-token-1234"
+    )
+
+    # Avatar moved and served under new name; old name returns 404.
+    assert client.get("/api/plugins/wing/a2a/v1/agents/pi-sre/avatar").status_code == 200
+    assert client.get("/api/plugins/wing/a2a/v1/agents/pi-rse/avatar").status_code == 404
+
+    # Ledger row now belongs to pi-sre.
+    row = lg.get_request(req_id)
+    assert row is not None and row["agent"] == "pi-sre"
+
+    # Rejects stale revision and invalid/same name cleanly.
+    assert (
+        client.post(
+            "/api/plugins/wing/a2a/v1/agents/pi-sre/rename",
+            json={"new_name": "pi-sre-2", "revision": snap["revision"]},
+        ).status_code
+        == 409
+    )
+    assert (
+        client.post(
+            "/api/plugins/wing/a2a/v1/agents/pi-sre/rename",
+            json={"new_name": "pi-sre", "revision": renamed["revision"]},
+        ).status_code
+        == 409
+    )

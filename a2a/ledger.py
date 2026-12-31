@@ -951,6 +951,18 @@ class Ledger:
             row = db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
             return dict(row) if row is not None else None
 
+    def rename_agent(self, old_agent: str, new_agent: str) -> int:
+        """Update agent name across delegation ledger rows when an agent is renamed."""
+        if old_agent == new_agent:
+            return 0
+        with self.open() as db:
+            db.execute("BEGIN IMMEDIATE")
+            cur = db.execute(
+                "UPDATE requests SET agent=? WHERE agent=?",
+                (new_agent, old_agent),
+            )
+            return int(cur.rowcount or 0)
+
     def pollable(self) -> list[dict[str, Any]]:
         now = time.time()
         with self.open() as db:

@@ -182,6 +182,10 @@ All routes are authenticated by Hermes under `/api/plugins/wing/a2a/v1`:
 - `POST /a2a/v1/agents/test`: fetch and validate a remote peer's A2A Agent Card
   and run a zero-cost `GetTask` capability probe (protocol version, push vs
   polling vs sync-only support, skills) before saving.
+- `POST /a2a/v1/agents/{agent}/rename`: atomically rename a configured remote
+  agent (with CAS `revision`), migrating its `.env` bearer token (or preserving
+  a custom native auth reference), cached Agent Card, custom avatar, and
+  delegation ledger history.
 - `GET /a2a/v1/requests`: inspect active and recent asynchronous delegation
   records (including `delivery_mode`, `poll_state`, `last_checked_at`,
   `poll_error`, `can_check`, and live interim `status_text`) across allowed
