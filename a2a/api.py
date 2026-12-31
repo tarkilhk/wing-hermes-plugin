@@ -25,12 +25,16 @@ def _resolve_package_name() -> str:
     if __package__:
         return __package__
     pkg_name = f"_wing_a2a_pkg_{abs(hash(str(_A2A_DIR)))}"
-    pkg = sys.modules.get(pkg_name)
-    if pkg is None or list(getattr(pkg, "__path__", [])) != [str(_A2A_DIR)]:
-        pkg = types.ModuleType(pkg_name)
-        pkg.__path__ = [str(_A2A_DIR)]
-        pkg.__package__ = pkg_name
-        sys.modules[pkg_name] = pkg
+    # Evict stale sibling modules on standalone hot-reload (e.g. in-place plugin
+    # upgrades where plugin_api.py re-executes api.py without restarting Python).
+    prefix = f"{pkg_name}."
+    for mod_name in [k for k in sys.modules if k == pkg_name or k.startswith(prefix)]:
+        sys.modules.pop(mod_name, None)
+    importlib.invalidate_caches()
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = [str(_A2A_DIR)]
+    pkg.__package__ = pkg_name
+    sys.modules[pkg_name] = pkg
     return pkg_name
 
 

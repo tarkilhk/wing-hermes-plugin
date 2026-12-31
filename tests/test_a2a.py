@@ -2394,3 +2394,31 @@ def test_background_send_failure_reports_real_error_detail(api, hermes_env, monk
         assert "Model runner crashed with OOM" in report["summary"]
     finally:
         hb.stop()
+
+
+def test_standalone_api_reload_evicts_stale_sibling_modules():
+    """In-place plugin upgrades reload a2a/api.py; sibling modules must not stay stale."""
+    import importlib.util
+    import sys
+    import types
+
+    api_path = Path(__file__).resolve().parents[1] / "a2a" / "api.py"
+    a2a_dir = api_path.parent
+    pkg_name = f"_wing_a2a_pkg_{abs(hash(str(a2a_dir)))}"
+
+    # Seed a stale synthetic package & stale store module lacking rename_card_unlocked.
+    stale_pkg = types.ModuleType(pkg_name)
+    stale_pkg.__path__ = [str(a2a_dir)]
+    stale_pkg.__package__ = pkg_name
+    stale_store = types.ModuleType(f"{pkg_name}.store")
+    sys.modules[pkg_name] = stale_pkg
+    sys.modules[f"{pkg_name}.store"] = stale_store
+
+    spec = importlib.util.spec_from_file_location("wing_a2a_api_reload_test", api_path)
+    assert spec is not None and spec.loader is not None
+    reloaded_api = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reloaded_api)
+
+    assert reloaded_api.store is not stale_store
+    assert hasattr(reloaded_api.store, "rename_card_unlocked")
+    assert hasattr(reloaded_api.avatars, "rename_avatar")
