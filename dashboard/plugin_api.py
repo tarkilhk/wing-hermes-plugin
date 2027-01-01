@@ -103,3 +103,11 @@ _a2a_api_spec = importlib.util.spec_from_file_location(
 _a2a_api = importlib.util.module_from_spec(_a2a_api_spec)
 _a2a_api_spec.loader.exec_module(_a2a_api)
 router.routes.extend(_a2a_api.router.routes)
+
+_connection_icons_spec = importlib.util.spec_from_file_location(
+    "wing_connection_icons_api",
+    Path(__file__).resolve().parent.parent / "connection_icons.py",
+)
+_connection_icons = importlib.util.module_from_spec(_connection_icons_spec)
+_connection_icons_spec.loader.exec_module(_connection_icons)
+router.routes.extend(_connection_icons.router.routes)

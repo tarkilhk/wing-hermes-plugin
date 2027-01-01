@@ -3,6 +3,12 @@
 User-facing changes for Wing Companion (`wing`). Published archives and catalog
 entries are attached to [GitHub Releases](https://github.com/tarkilhk/wing-hermes-plugin/releases).
 
+## [0.9.0] - 2027-01-01
+
+### Added
+
+- **Cross-device custom connection icons (`/connection-icons/v1`).** Adds a host-scoped custom icon store under `<default_hermes_root>/plugin-data/wing/connection-icons/` with `GET /connection-icons/v1` (manifest + SHA-256 hashes), `GET /connection-icons/v1/{slug}` (ETag/`304 Not Modified` caching), `PUT /connection-icons/v1/{slug}` (bounded streaming raw binary or base64 JSON upload with strict PNG/JPEG/WebP header and `<= 256×256` / `<= 45 KB` validation and atomic `0o600` writes), and `DELETE /connection-icons/v1/{slug}`. Enables Wing clients across devices to upload, sync, and reset custom artwork for services without a bundled icon while remaining fully optional on vanilla Hermes hosts.
+
 ## [0.8.3] - 2027-01-01
 
 ### Fixed

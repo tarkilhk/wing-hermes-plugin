@@ -24,6 +24,7 @@ def test_installed_plugin_loads_routes_through_native_loader(tmp_path, monkeypat
     shutil.copytree(ROOT / "a2a", installed / "a2a")
     shutil.copy(ROOT / "plugin.yaml", installed / "plugin.yaml")
     shutil.copy(ROOT / "drafts.py", installed / "drafts.py")
+    shutil.copy(ROOT / "connection_icons.py", installed / "connection_icons.py")
     shutil.copy(ROOT / "interactive_answers.py", installed / "interactive_answers.py")
     shutil.copy(ROOT / "quota_history.py", installed / "quota_history.py")
     shutil.copy(ROOT / "wing_sessions.py", installed / "wing_sessions.py")
@@ -44,6 +45,8 @@ def test_installed_plugin_loads_routes_through_native_loader(tmp_path, monkeypat
             "/a2a/v1/requests/{request_id}/check",
             "/a2a/v1/agents/{agent}/avatar",
             "/a2a/v1/agents/{agent}/rename",
+            "/connection-icons/v1",
+            "/connection-icons/v1/{slug}",
         }
     finally:
         sys.modules.pop(api.__name__, None)

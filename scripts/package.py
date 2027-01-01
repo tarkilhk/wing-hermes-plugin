@@ -13,6 +13,7 @@ FILES = (
     "plugin.yaml",
     "__init__.py",
     "drafts.py",
+    "connection_icons.py",
     "interactive_answers.py",
     "quota_history.py",
     "wing_sessions.py",
